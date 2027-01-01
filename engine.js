@@ -1934,6 +1934,41 @@ function strictSkinMask(rgba, w, h) {
   }
   return out;
 }
+/* ===== v2.12.0 human-component filter (Ahmed: filter the photo and
+   exclude any human component in it — hand/fingers/face — before
+   modelling). Skin-colour components (strict skin, saturated piece
+   colours protected) plus the hand-landmark mask when available are
+   human; they are dilated slightly and subtracted from the piece mask,
+   and any mask component that is mostly human is dropped whole. ===== */
+function humanMask(rgba, w, h, opts) {
+  opts = opts || {};
+  const skin = opts.skin || strictSkinMask(rgba, w, h);
+  const out = Uint8Array.from(skin);
+  if (opts.hand) for (let p = 0; p < w * h; p++) if (opts.hand[p]) out[p] = 1;
+  // keep only real human blobs (hand/finger/face), not scattered pixels
+  const { label, comps } = components(out, w, h);
+  const keep = new Set(comps.filter(c => c.size > Math.max(24, 0.0006 * w * h)).map(c => c.id));
+  const clean = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) if (label[p] >= 0 && keep.has(label[p])) clean[p] = 1;
+  return clean;
+}
+function humanInfo(rgba, w, h, opts) {
+  const hm = humanMask(rgba, w, h, opts);
+  let n = 0; for (let p = 0; p < w * h; p++) n += hm[p];
+  return { humanFrac: n / (w * h), humanPx: n, present: n > 0.004 * w * h };
+}
+function filterHumanComponents(mask, rgba, w, h, opts) {
+  opts = opts || {};
+  const hm = humanMask(rgba, w, h, opts);
+  let humanPx = 0; for (let p = 0; p < w * h; p++) humanPx += hm[p];
+  if (!humanPx) return { mask, removed: 0, humanFrac: 0 };
+  const dil = dilate(hm, w, h, Math.max(1, Math.round(Math.min(w, h) / 240)));
+  let out = new Uint8Array(w * h), removed = 0;
+  for (let p = 0; p < w * h; p++) { out[p] = mask[p] && !dil[p] ? 1 : 0; if (mask[p] && !out[p]) removed++; }
+  // drop any remaining component that is mostly human (finger chunk)
+  out = dropSkinComponents(out, hm, w, h, opts.points);
+  return { mask: out, removed, humanFrac: humanPx / (w * h) };
+}
 function subtractDilated(mask, bad, w, h, iters) {
   if (!bad) return mask;
   const bd = dilate(bad, w, h, iters);
@@ -2107,7 +2142,7 @@ function refineMask(mask, rgba, w, h, opts) {
     // extracted object is already morph-cleaned; heavy opening/tendril
     // reconstruction would erode fork tines — light clean only
     let m2 = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin: opts.skin || strictSkinMask(rgba, w, h), points: opts.points });
-    return purgeBackground(fillSmallHoles(m2, w, h), rgba, w, h, opts.points); // v2.7.0 extracted object already clean
+    return filterHumanComponents(purgeBackground(fillSmallHoles(m2, w, h), rgba, w, h, opts.points), rgba, w, h, opts).mask; // v2.12.0 no human component
   }
   const skin = opts.skin || strictSkinMask(rgba, w, h);
   mask = completeAxisObject(mask, rgba, w, h, opts.points); // v2.11.0 head-to-tail, side blocks out
@@ -2117,7 +2152,7 @@ function refineMask(mask, rgba, w, h, opts) {
     // heavy matting/purge would eat the clear shell back to the inner part
     let m3 = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
     m3 = dropDetachedComponents(m3, w, h, opts.points);
-    return fillSmallHoles(m3, w, h);
+    return filterHumanComponents(fillSmallHoles(m3, w, h), rgba, w, h, opts).mask; // v2.12.0 no human component
   }
   // v1.5.0 void guarantee: refinement may adjust the edge band only.
   // Pixels well outside the original mask (clamp void, background)
@@ -2230,6 +2265,7 @@ function refineMask(mask, rgba, w, h, opts) {
   for (let p = 0; p < w * h; p++) if (distOut[p] > bandPx) m[p] = 0;
   m = stripTablePlane(m, rgba, w, h, opts.points); // v2.3.0 final: no table plane, transparent body complete
   m = dropFarAxisComponents(m, w, h, opts.points); // v2.11.0 final: no far side blocks
+  m = filterHumanComponents(m, rgba, w, h, opts).mask; // v2.12.0 final: hand/fingers/face out
   return m;
 }
 /* Auto multi-part prompts: salient minus skin minus hand, distance peaks
@@ -2822,7 +2858,7 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { pointsAxis, farAxisInfo, dropFarAxisComponents, headOutsideInfo, completeAxisObject, trackTemplate, wholeObjectInfo, completeWholeObject, purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, gearInfo, gearDepthCapMM, plateCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { humanMask, humanInfo, filterHumanComponents, pointsAxis, farAxisInfo, dropFarAxisComponents, headOutsideInfo, completeAxisObject, trackTemplate, wholeObjectInfo, completeWholeObject, purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, gearInfo, gearDepthCapMM, plateCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);

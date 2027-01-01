@@ -213,10 +213,10 @@ async function checkResume() {
       const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
       if (p) {
         await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
-        toast('حُدّث البرنامج إلى v2.11.0 ✅ واستُرجع مشروعك كما كان');
+        toast('حُدّث البرنامج إلى v2.12.0 ✅ واستُرجع مشروعك كما كان');
         return;
       }
-      toast('حُدّث البرنامج إلى v2.11.0 ✅');
+      toast('حُدّث البرنامج إلى v2.12.0 ✅');
     }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
@@ -757,7 +757,10 @@ async function segmentImage(image, seed, job) {
       handLandmarks = hands;
       handMask = hands ? E.handMaskFromLandmarks(hands, image.w, image.h) : null;
       segCheck(job); segProgress(42, 'تم تحليل الصورة، جارٍ تحديد القطعة…');
-      if (hands) segStatus('تم كشف اليد واستبعادها، جارٍ فصل القطعة التي تحملها…', 45);
+      // v2.12.0 human filter: any human component (hand/fingers/face)
+      // is filtered out of the photo before modelling, always.
+      const human = E.humanInfo(image.rgba, image.w, image.h, { hand: handMask });
+      if (hands || human.present) segStatus('فلترة الصورة: استُبعد أي مكوّن بشري (يد/أصابع/وجه)، جارٍ فصل القطعة وحدها…', 45);
     }
     if (!posPoints.length) {
       const cand = E.candidatePointsV2(image.rgba, image._salient, image.w, image.h, handMask);
@@ -1930,12 +1933,18 @@ const viewer = (() => {
     void main(){ vn=nm*n; vc=c; gl_Position=m*vec4(p,1.0); }`;
   const fs = `precision mediump float; varying vec3 vn; varying vec3 vc;
     void main(){ vec3 N=normalize(vn);
-    float key=max(dot(N,normalize(vec3(0.45,0.75,0.85))),0.0);
-    float fill=max(dot(N,normalize(vec3(-0.65,-0.15,0.55))),0.0)*0.38;
-    float rim=pow(1.0-max(N.z,0.0),2.2)*0.55;
-    vec3 H=normalize(normalize(vec3(0.45,0.75,0.85))+vec3(0.0,0.0,1.0));
-    float spec=pow(max(dot(N,H),0.0),64.0)*0.34; // v2.8.0 metallic reference lighting
-    vec3 col=vc*(0.30+0.82*key+fill)+vec3(0.55,0.75,1.0)*rim*0.42+spec;
+    // v2.12.0 reference look (Ahmed: gear after modelling must match the
+    // reference shape): brushed-steel shading on a charcoal backdrop.
+    float key=max(dot(N,normalize(vec3(-0.45,0.65,0.85))),0.0);
+    float fill=max(dot(N,normalize(vec3(0.65,-0.25,0.55))),0.0)*0.30;
+    float rim=pow(1.0-max(N.z,0.0),2.4)*0.38;
+    vec3 H=normalize(normalize(vec3(-0.45,0.65,0.85))+vec3(0.0,0.0,1.0));
+    float spec=pow(max(dot(N,H),0.0),72.0)*0.30;
+    float mx=max(vc.r,max(vc.g,vc.b)), mn=min(vc.r,min(vc.g,vc.b));
+    float sat=mx>0.001?(mx-mn)/mx:0.0;
+    float grey=dot(vc,vec3(0.333));
+    vec3 base=mix(vec3(grey),vc,clamp(sat*2.2,0.12,1.0)); // steel stays steel, red pads stay red
+    vec3 col=base*(0.62+0.48*key+fill)+vec3(0.85,0.90,0.98)*rim*0.30+spec;
     gl_FragColor=vec4(min(col,vec3(1.0)),1.0); }`;
   function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
   const prog = gl.createProgram();
@@ -2003,7 +2012,8 @@ const viewer = (() => {
     const wpx = cv.clientWidth * dpr, hpx = (IS_IOS ? 320 : 420) * dpr;
     if (cv.width !== wpx || cv.height !== hpx) { cv.width = wpx; cv.height = hpx; }
     gl.viewport(0, 0, cv.width, cv.height);
-    gl.clearColor(0.015, 0.06, 0.16, 1); // v2.8.0 dark reference background gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.clearColor(0.085, 0.085, 0.095, 1); // v2.12.0 charcoal reference backdrop
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!count) return;
     gl.uniformMatrix4fv(locM, false, mat());
     { const cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry);
@@ -2291,7 +2301,7 @@ if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) e
    running, or a PC generation job is in flight. The project and the
    current screen are saved first and restored after the reload.
    Android keeps its native silent APK update, so file:// is skipped. */
-const APP_VERSION = '2.11.0';
+const APP_VERSION = '2.12.0';
 let pendingUpdateVersion = '', updateApplying = false;
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
 function isNewerVersion(a, b) {

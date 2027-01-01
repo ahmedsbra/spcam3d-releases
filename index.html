@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>SpCam3d — صورة إلى مجسّم ثلاثي الأبعاد</title>
 <meta name="theme-color" content="#0b5ed7">
-<link rel="manifest" href="manifest.json?v=2.11.0">
+<link rel="manifest" href="manifest.json?v=2.12.0">
 <link rel="icon" href="icon-192.png">
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -24,6 +24,7 @@ main{padding:12px 14px 90px;max-width:640px;margin:auto}
 .row{display:flex;gap:8px}.row .btn{flex:1}
 .screen{display:none}.screen.on{display:block}
 canvas.view{width:100%;border-radius:14px;background:#041e42;touch-action:none;display:block;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+#gl{background:radial-gradient(circle at 50% 42%,#3a3a3e 0%,#1c1c1f 62%,#101012 100%)}
 #piece-canvas{background:repeating-conic-gradient(#dfe9f5 0 25%,#fff 0 50%) 0 0/22px 22px;margin:auto;max-width:100%}
 #seg-progress{background:#0004;border-radius:12px;padding:12px;margin:10px 0}
 #seg-bar-wrap{background:#0006;border-radius:8px;height:16px;overflow:hidden;margin:8px 0}
@@ -62,7 +63,7 @@ video#cam{width:100%;border-radius:14px;background:#000;display:block;touch-acti
 </head>
 <body>
 <div id="upd"></div>
-<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v2.11.0</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
+<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v2.12.0</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
 <main>
 <!-- HOME -->
 <section id="scr-home" class="screen on">
@@ -261,7 +262,7 @@ video#cam{width:100%;border-radius:14px;background:#000;display:block;touch-acti
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v2.11.0 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
+<footer>SpCam3d v2.12.0 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>
@@ -273,7 +274,7 @@ video#cam{width:100%;border-radius:14px;background:#000;display:block;touch-acti
 <input type="file" id="file-burst-gallery" accept="image/*" multiple hidden>
 <div id="boot-err" style="display:none;background:#7a1020;color:#fff;border-radius:12px;padding:14px;margin:12px;font-size:15px;line-height:1.7"></div>
 <script>window.addEventListener('error',function(e){var d=document.getElementById('boot-err');if(d&&!window.__spcamReady){d.style.display='block';d.textContent='تعذّر بدء البرنامج على هذا المتصفح. أغلق الصفحة وافتح الرابط من جديد، وإن تكرر فامسح بيانات الموقع من إعدادات Safari ثم افتحه.';}});</script>
-<script src="engine.js?v=2.11.0"></script>
-<script src="app.js?v=2.11.0"></script>
+<script src="engine.js?v=2.12.0"></script>
+<script src="app.js?v=2.12.0"></script>
 </body>
 </html>
