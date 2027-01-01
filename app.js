@@ -22,6 +22,8 @@ window.__updateProgress = pct => {
 let img = null;          // {rgba,w,h,bitmap}
 let mask = null;         // Uint8Array
 let extraDepths = [];    // depth maps from extra photos (same size as main after resize)
+let extraPhotos = [];    // v1.6.0 saved angle photos [{blob, angleDeg}] in the project
+let pendingAngleDeg = null;
 let mesh = null;
 let tool = 'tap';
 let posPoints = [], negPoints = [], segHistory = [];
@@ -83,6 +85,7 @@ async function saveProjectNow(stage) {
     pieceBlob, thumb: thumbCv.toDataURL('image/jpeg', 0.7),
     mask: mask ? Uint8Array.from(mask) : null,
     posPoints: posPoints.map(q => ({ ...q })), negPoints: negPoints.map(q => ({ ...q })),
+    extraPhotos: extraPhotos.map(e => ({ blob: e.blob, angleDeg: e.angleDeg })),
     settings: { ...settings },
     meshStats: mesh ? mesh.stats : null
   };
@@ -97,13 +100,15 @@ function autosave(stage) {
 }
 async function openProject(p, target) {
   const loaded = await loadImageSource(p.photoBlob);
-  img = loaded; extraDepths = []; segHistory = []; handMask = null; handLandmarks = null;
+  img = loaded; extraDepths = []; extraPhotos = (p.extraPhotos || []).filter(e => e && e.blob);
+  segHistory = []; handMask = null; handLandmarks = null;
   mask = p.mask ? Uint8Array.from(p.mask) : null;
   if (mask && mask.length !== img.w * img.h) mask = null;
   posPoints = p.posPoints || []; negPoints = p.negPoints || [];
   if (p.settings) { Object.assign(settings, p.settings); saveSettings(); bindSettings(); }
   currentProjectId = p.id; currentProjectName = p.name;
   segQuality = mask ? E.maskQuality(mask, img.rgba, img.w, img.h, { points: posPoints }) : null;
+  if (extraPhotos.length && mask) await restoreExtraDepths();
   if (target === 'view' && mask) {
     await freeHeavyModels(); show('scr-view'); requestAnimationFrame(rebuild);
   } else {
@@ -235,19 +240,42 @@ async function loadImageSource(source) {
   const rgba = ctx.getImageData(0, 0, w, h).data;
   return { rgba, w, h, canvas: cv };
 }
+async function restoreExtraDepths() {
+  // v1.6.0: angle photos are saved in the project; their depth/mask are
+  // recomputed on reopen so the multi-view model is rebuilt identically.
+  extraDepths = [];
+  for (const e of extraPhotos) {
+    try {
+      const loaded = await loadImageSource(e.blob);
+      const m = await runSegmentation(loaded); if (!m) continue;
+      const d = E.estimateDepth(loaded.rgba, m, loaded.w, loaded.h, settings.detail / 100);
+      extraDepths.push({ d: resizeDepth(d, loaded.w, loaded.h, img.w, img.h),
+        mask: E.resizeMaskNearest(m, loaded.w, loaded.h, img.w, img.h), w: img.w, h: img.h,
+        angleDeg: e.angleDeg, angle: 'orbit' });
+    } catch (err) { /* one bad angle never blocks the project */ }
+  }
+  if (extraDepths.length) toast('استُرجعت زوايا مشروعك (' + extraDepths.length + ') لبناء المجسّم الحقيقي ✅');
+}
 async function onPhoto(file, isExtra) {
   try {
     const loaded = await loadImageSource(file);
     if (isExtra && img) {
       const m = await runSegmentation(loaded); if (!m) return;
       const d = E.estimateDepth(loaded.rgba, m, loaded.w, loaded.h, settings.detail / 100);
-      extraDepths.push({ d: resizeDepth(d, loaded.w, loaded.h, img.w, img.h), angle: currentAngle });
+      const angleDeg = pendingAngleDeg != null ? pendingAngleDeg
+        : ({ front: 0, right: 90, left: 270, top: 45 }[currentAngle] || 45);
+      pendingAngleDeg = null;
+      extraDepths.push({ d: resizeDepth(d, loaded.w, loaded.h, img.w, img.h),
+        mask: E.resizeMaskNearest(m, loaded.w, loaded.h, img.w, img.h), w: img.w, h: img.h,
+        angle: currentAngle, angleDeg });
+      try { extraPhotos.push({ blob: await canvasBlob(loaded.canvas, 'image/jpeg', 0.88), angleDeg }); } catch (e) {}
+      await saveProjectNow('seg').catch(() => {}); // angle photo saved instantly
       autosave('seg');
       toast('أُضيفت زاوية «' + angleLabel(currentAngle) + '» لتحسين العمق (' + extraDepths.length + ')');
       advanceAngle();
       return;
     }
-    img = loaded; extraDepths = []; posPoints = []; negPoints = []; segHistory = []; handMask = null; handLandmarks = null; segQuality = null;
+    img = loaded; extraDepths = []; extraPhotos = []; posPoints = []; negPoints = []; segHistory = []; handMask = null; handLandmarks = null; segQuality = null;
     mask = null; mesh = null; currentProjectId = null; currentProjectName = '';
     show('scr-seg');
     segStatus('حُفظت صورتك في مشاريعي فوراً ✅ جارٍ فصل القطعة…');
@@ -887,29 +915,32 @@ $('brush').oninput = e => $('brush-val').textContent = e.target.value;
 /* ---------- build mesh ---------- */
 function rebuild() {
   if (!img || !mask) return;
-  let depth = E.estimateDepth(img.rgba, mask, img.w, img.h, settings.detail / 100);
+  // v1.6.0 multi-view: silhouette union adds parts seen only from other
+  // angles; orbit depth fusion weights side views (true thickness) most
+  // and mirrors the back view. Voids stay void — union only touches the
+  // growing piece, depth only inside the fused mask.
+  let buildMask = mask, buildRgba = img.rgba;
   if (extraDepths.length) {
-    // v1.4.0 multi-angle fusion: side/top views raise thickness where the
-    // front view flattens; max-blend inside the mask only, voids stay void
-    const mx = new Float32Array(depth.length);
-    for (const e of extraDepths) {
-      const d = e.d || e, scale = (e.angle === 'right' || e.angle === 'left') ? 1.18 : e.angle === 'top' ? 1.08 : 1;
-      for (let p = 0; p < mx.length; p++) if (mask[p]) mx[p] = Math.max(mx[p], Math.min(1, d[p] * scale));
+    const fused = E.fuseSilhouettes(mask, img.w, img.h, extraDepths);
+    if (fused.added > 0) {
+      buildMask = fused.mask;
+      buildRgba = E.inpaintAddedColors(img.rgba, mask, buildMask, img.w, img.h);
     }
-    for (let p = 0; p < depth.length; p++)
-      depth[p] = mask[p] ? Math.min(1, Math.max(depth[p], 0.45 * depth[p] + 0.65 * mx[p])) : 0;
   }
-  mesh = E.buildMesh(mask, depth, img.w, img.h, {
+  let depth = E.estimateDepth(img.rgba, buildMask, img.w, img.h, settings.detail / 100);
+  if (extraDepths.length) depth = E.fuseOrbitDepths(depth, buildMask, img.w, img.h, extraDepths);
+  mesh = E.buildMesh(buildMask, depth, img.w, img.h, {
     widthMM: settings.width, depthMM: settings.depth,
     baseMM: settings.baseOn ? settings.base : 0.4,
-    grid: IS_IOS ? Math.min(settings.grid, 170) : settings.grid, smooth: settings.smooth / 100, rgba: img.rgba
+    grid: IS_IOS ? Math.min(settings.grid, 170) : settings.grid, smooth: settings.smooth / 100, rgba: buildRgba
   });
   const s = mesh.stats;
   $('stats').innerHTML =
     `<div>الأبعاد<br><b>${s.sizeMM[0].toFixed(1)} × ${s.sizeMM[1].toFixed(1)} × ${s.sizeMM[2].toFixed(1)} مم</b></div>` +
     `<div>الحجم<br><b>${(s.volumeMM3 / 1000).toFixed(1)} سم³</b></div>` +
     `<div>المثلثات<br><b>${s.triangles.toLocaleString('ar')}</b></div>` +
-    `<div>صلاحية الطباعة<br><b>${s.watertight ? '✅ مغلق تماماً' : '⚠️ حواف مفتوحة ' + s.openEdges}</b></div>`;
+    `<div>صلاحية الطباعة<br><b>${s.watertight ? '✅ مغلق تماماً' : '⚠️ حواف مفتوحة ' + s.openEdges}</b></div>` +
+    (extraDepths.length ? `<div>زوايا البناء<br><b>${extraDepths.length + 1} زاوية (فيديو/صور)</b></div>` : '');
   viewer.setMesh(mesh);
   autosave('mesh');
 }
@@ -1042,6 +1073,92 @@ $('btn-angle-cam').onclick = async () => { extraMode = true; await $('btn-camera
 $('btn-angle-skip').onclick = () => advanceAngle();
 $('btn-angle-done').onclick = () => { $('angle-guide').style.display = 'none'; toast('حُفظت الزوايا (' + extraDepths.length + ') — حوّل إلى مجسّم'); };
 $('file').onchange = e => { if (e.target.files[0]) onPhoto(e.target.files[0], extraMode); e.target.value = ''; };
+/* ---------- v1.6.0 orbit video + multi-angle photos ----------
+   Ahmed: real modelling from an orbit video / many angle photos, saved
+   in projects. Frames are extracted on-device, blurry ones rejected by
+   sharpness, clear frames spread around the orbit become real views:
+   main view + angle views fused for depth/back/silhouette. Every angle
+   photo is saved in the project instantly (extraPhotos) so reopening
+   rebuilds the same multi-view model. */
+async function onMultiPhotos(files) {
+  const list = Array.from(files || []).filter(f => /^image\//.test(f.type || 'image/'));
+  if (!list.length) return toast('اختر صوراً من زوايا مختلفة حول القطعة');
+  toast('جارٍ بناء مجسّم حقيقي من ' + list.length + ' صورة بزوايا مختلفة…');
+  await onPhoto(list[0], false);
+  if (!img) return;
+  for (let i = 1; i < list.length; i++) {
+    pendingAngleDeg = Math.round(i * 360 / list.length);
+    segStatus('جارٍ تحليل الزاوية ' + (i + 1) + ' من ' + list.length + ' وحفظها في مشروعك…');
+    await onPhoto(list[i], true);
+  }
+  show('scr-seg'); drawSeg();
+  toast('اكتملت الزوايا (' + list.length + ') وحُفظت في مشروعك ✅ اضغط «حوّل إلى مجسّم 3D»');
+}
+function seekVideo(video, t) {
+  return new Promise((resolve, reject) => {
+    const to = setTimeout(() => reject(new Error('video seek timeout')), 8000);
+    video.onseeked = () => { clearTimeout(to); resolve(); };
+    video.onerror = () => { clearTimeout(to); reject(new Error('video error')); };
+    video.currentTime = t;
+  });
+}
+async function onOrbitVideo(file) {
+  const url = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.muted = true; video.playsInline = true; video.preload = 'auto'; video.src = url;
+  try {
+    await new Promise((resolve, reject) => {
+      const to = setTimeout(() => reject(new Error('تعذّر فتح الفيديو')), 15000);
+      video.onloadedmetadata = () => { clearTimeout(to); resolve(); };
+      video.onerror = () => { clearTimeout(to); reject(new Error('تعذّر فتح الفيديو')); };
+    });
+    const dur = video.duration;
+    if (!isFinite(dur) || dur < 1) throw new Error('فيديو قصير جداً — صوّر دورة كاملة حول القطعة');
+    const maxDim = IS_IOS ? 384 : 512;
+    const sc = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+    const w = Math.max(2, Math.round(video.videoWidth * sc)), h = Math.max(2, Math.round(video.videoHeight * sc));
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const ctx = cv.getContext('2d');
+    const CANDS = 24, cands = [];
+    show('scr-seg');
+    for (let i = 0; i < CANDS; i++) {
+      const t = dur * (0.04 + 0.92 * i / (CANDS - 1));
+      segStatus('جارٍ استخراج إطارات واضحة من الفيديو الدائري… ' + Math.round(i / CANDS * 100) + '%');
+      await seekVideo(video, t);
+      ctx.drawImage(video, 0, 0, w, h);
+      const rgba = ctx.getImageData(0, 0, w, h).data;
+      const blob = await canvasBlob(cv, 'image/jpeg', 0.88);
+      cands.push({ t, sharp: E.frameSharpness(rgba, w, h), blob });
+      await new Promise(r => setTimeout(r, 0)); // let Safari reclaim
+    }
+    const views = E.selectOrbitFrames(cands, IS_IOS ? 6 : 8);
+    if (views.length < 2) throw new Error('لم أجد إطارات واضحة كافية — صوّر ببطء وإضاءة جيدة');
+    // main view: sharpest frame in the middle half of the orbit
+    const mid = views.filter(v => v.t > dur * 0.25 && v.t < dur * 0.75);
+    const main = (mid.length ? mid : views).reduce((a, b) => b.sharp > a.sharp ? b : a);
+    segStatus('اختُيرت ' + views.length + ' زاوية واضحة من الفيديو ✅ جارٍ فصل القطعة وبناء العمق والظهر…');
+    await onPhoto(main.blob, false);
+    if (!img) return;
+    for (const v of views) {
+      if (v === main) continue;
+      pendingAngleDeg = Math.round(((v.t - main.t) / dur * 360 + 360) % 360);
+      segStatus('جارٍ تحليل زاوية ' + pendingAngleDeg + '° من الفيديو وحفظها في مشروعك…');
+      await onPhoto(v.blob, true);
+    }
+    show('scr-seg'); drawSeg();
+    toast('بُنيت الزوايا من الفيديو (' + views.length + ') وحُفظت في مشروعك ✅ اضغط «حوّل إلى مجسّم 3D»');
+  } catch (err) {
+    toast('تعذّر تحليل الفيديو: ' + err.message);
+  } finally {
+    video.removeAttribute('src'); try { video.load(); } catch (e) {}
+    URL.revokeObjectURL(url);
+  }
+}
+const _btnVideo = $('btn-video'); if (_btnVideo) _btnVideo.onclick = () => $('file-video').click();
+const _btnMulti = $('btn-multi-photos'); if (_btnMulti) _btnMulti.onclick = () => $('file-multi').click();
+const _fileVideo = $('file-video'); if (_fileVideo) _fileVideo.onchange = e => { if (e.target.files[0]) onOrbitVideo(e.target.files[0]); e.target.value = ''; };
+const _fileMulti = $('file-multi'); if (_fileMulti) _fileMulti.onchange = e => { if (e.target.files.length) onMultiPhotos(e.target.files); e.target.value = ''; };
+
 $('btn-camera').onclick = async () => {
   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
     try {

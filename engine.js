@@ -1347,7 +1347,169 @@ function maskBBox(mask, w, h, padFrac) {
   maxX=Math.min(w-1,maxX+pad); maxY=Math.min(h-1,maxY+pad);
   return {x:minX,y:minY,w:maxX-minX+1,h:maxY-minY+1};
 }
-const api = { maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+
+/* ---------- v1.6.0 orbit video / multi-photo reconstruction ----------
+   Ahmed: «اجعل البرنامج يجسم تجسيم حقيقي... واضف ما يلزم من مهارات
+   تحليل ودقه» + multi-angle photos saved in projects. Free on-device:
+   sharp-frame selection from an orbit video, silhouette tracking across
+   views, depth fusion weighted by view angle (side views carry true
+   thickness, the back view is mirrored onto the underside), silhouette
+   union so parts seen only from another angle (pole, nut, back arms)
+   join the model, and a thickness estimate from silhouette-width
+   variation around the orbit. Honest limit: without camera calibration
+   / a GPU reconstruction model this is visual-hull-style fusion, not
+   photogrammetry; voids and arms are preserved, the back is informed
+   by the back frames instead of invented from one photo. */
+function frameSharpness(rgba, w, h) {
+  // Laplacian energy on a stride grid — picks clear frames, rejects blur
+  let s = 0, n = 0;
+  const lum = (x, y) => { const i = (y * w + x) * 4; return 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]; };
+  for (let y = 2; y < h - 2; y += 3) for (let x = 2; x < w - 2; x += 3) {
+    const lap = 4 * lum(x, y) - lum(x - 2, y) - lum(x + 2, y) - lum(x, y - 2) - lum(x, y + 2);
+    s += lap * lap; n++;
+  }
+  return n ? s / n : 0;
+}
+function selectOrbitFrames(cands, maxN) {
+  // cands: [{t, sharp}] in time order. Keep maxN clear frames spread
+  // around the whole orbit: split into maxN time bins, sharpest per bin.
+  if (!cands.length) return [];
+  maxN = Math.max(1, Math.min(maxN || 8, cands.length));
+  const t0 = cands[0].t, t1 = cands[cands.length - 1].t, span = Math.max(1e-6, t1 - t0);
+  const bins = Array.from({ length: maxN }, () => null);
+  for (const c of cands) {
+    const b = Math.min(maxN - 1, Math.floor((c.t - t0) / span * maxN));
+    if (!bins[b] || c.sharp > bins[b].sharp) bins[b] = c;
+  }
+  return bins.filter(Boolean);
+}
+function silhouetteProfile(mask, w, h) {
+  const bb = maskBBox(mask, w, h, 0);
+  if (!bb) return null;
+  const rows = new Float32Array(bb.h);
+  for (let y = 0; y < bb.h; y++) {
+    let mn = w, mx = -1;
+    for (let x = 0; x < w; x++) if (mask[(bb.y + y) * w + x]) { if (x < mn) mn = x; if (x > mx) mx = x; }
+    rows[y] = mx >= 0 ? (mx - mn + 1) / bb.w : 0;
+  }
+  return { bbox: bb, rows, aspect: bb.w / Math.max(1, bb.h) };
+}
+function orbitThicknessRatio(profiles) {
+  // Width of the silhouette swings as the camera orbits: narrowest view
+  // approximates true thickness, widest the face width.
+  const widths = (profiles || []).filter(Boolean).map(p => p.bbox.w / Math.max(1, p.bbox.h));
+  if (widths.length < 2) return null;
+  const mx = Math.max(...widths), mn = Math.min(...widths);
+  return mx > 0 ? Math.min(1, Math.max(0.08, mn / mx)) : null;
+}
+function resizeMaskNearest(mask, w, h, tw, th) {
+  const out = new Uint8Array(tw * th);
+  for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++)
+    out[y * tw + x] = mask[Math.min(h - 1, (y * h / th) | 0) * w + Math.min(w - 1, (x * w / tw) | 0)] ? 1 : 0;
+  return out;
+}
+function alignMaskTo(mask, w, h, mainMask, tw, th) {
+  // Align another view's silhouette onto the main view by bounding box
+  // (centre + height), so a pole/arm seen only from that angle lands in
+  // the right place instead of at raw image coordinates.
+  const a = maskBBox(mask, w, h, 0), b = maskBBox(mainMask, tw, th, 0);
+  const out = new Uint8Array(tw * th);
+  if (!a || !b) return out;
+  const sc = b.h / Math.max(1, a.h);
+  const aw = Math.max(1, Math.round(a.w * sc));
+  const ox = Math.round(b.x + b.w / 2 - aw / 2), oy = b.y;
+  for (let y = 0; y < b.h; y++) for (let x = 0; x < aw; x++) {
+    const sx = a.x + Math.min(a.w - 1, (x / sc) | 0), sy = a.y + Math.min(a.h - 1, (y / sc) | 0);
+    const tx = ox + x, ty = oy + y;
+    if (tx >= 0 && ty >= 0 && tx < tw && ty < th && mask[sy * w + sx]) out[ty * tw + tx] = 1;
+  }
+  return out;
+}
+function fuseSilhouettes(mainMask, w, h, extras) {
+  // Union with other views' aligned silhouettes. Additions must touch
+  // (within a few px) the growing union — a detached background blob in
+  // one frame can never join the piece.
+  const out = Uint8Array.from(mainMask);
+  // protect interior voids of the main view (clamp opening): flood the
+  // exterior background from the border; enclosed non-mask = void, and
+  // no other view may fill it (back silhouette is solid there).
+  const exterior = new Uint8Array(w * h), stack = [];
+  for (let x = 0; x < w; x++) { stack.push(x, (h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { stack.push(y * w, y * w + w - 1); }
+  while (stack.length) {
+    const q = stack.pop();
+    if (exterior[q] || mainMask[q]) continue;
+    exterior[q] = 1;
+    const x = q % w, y = (q / w) | 0;
+    if (x > 0) stack.push(q - 1); if (x < w - 1) stack.push(q + 1);
+    if (y > 0) stack.push(q - w); if (y < h - 1) stack.push(q + w);
+  }
+  let added = 0;
+  for (const e of extras || []) {
+    if (!e || !e.mask) continue;
+    const al = alignMaskTo(e.mask, e.w || w, e.h || h, mainMask, w, h);
+    const near = dilate(out, w, h, 3);
+    for (let p = 0; p < w * h; p++) if (al[p] && !out[p] && near[p] && exterior[p]) { out[p] = 1; added++; }
+  }
+  return { mask: out, added };
+}
+function fuseOrbitDepths(depth, mask, w, h, extras) {
+  // extras: [{d, angleDeg, mask, w, h}] depth maps already resized to w,h.
+  // Side views (~90/270deg) carry real thickness -> strongest weight.
+  // Back view (~180deg) is mirrored horizontally before fusion.
+  const out = Float32Array.from(depth);
+  const acc = new Float32Array(w * h), wsum = new Float32Array(w * h);
+  for (const e of extras || []) {
+    if (!e || !e.d) continue;
+    const ang = ((e.angleDeg == null ? 45 : e.angleDeg) % 360 + 360) % 360;
+    const side = Math.abs(Math.sin(ang * Math.PI / 180));       // 1 at side, 0 front/back
+    const weight = 0.55 + 0.75 * side;
+    const mirror = ang > 120 && ang < 240;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const p = y * w + x; if (!mask[p]) continue;
+      const sx = mirror ? (w - 1 - x) : x;
+      const v = Math.min(1, e.d[y * w + sx] * (1 + 0.18 * side));
+      acc[p] += v * weight; wsum[p] += weight;
+    }
+  }
+  for (let p = 0; p < w * h; p++) {
+    if (!mask[p]) { out[p] = 0; continue; }
+    if (wsum[p] > 0) {
+      const fused = acc[p] / wsum[p];
+      out[p] = Math.min(1, Math.max(out[p] * 0.45 + fused * 0.65, out[p]));
+    }
+  }
+  return out;
+}
+
+function inpaintAddedColors(rgba, mainMask, fusedMask, w, h) {
+  // Parts added from other angles have background colour in the main
+  // photo; paint them with the nearest piece colour instead (black
+  // holder stays black, never green/pink background).
+  const out = Uint8ClampedArray.from(rgba);
+  const src = new Int32Array(w * h).fill(-1), queue = [];
+  for (let p = 0; p < w * h; p++) if (mainMask[p]) {
+    const i = p * 4, mx = Math.max(rgba[i], rgba[i + 1], rgba[i + 2]);
+    const redPad = rgba[i] > 65 && rgba[i] > rgba[i + 1] * 1.55;
+    if (mx < 130 || redPad) { src[p] = p; queue.push(p); }
+  }
+  if (!queue.length) for (let p = 0; p < w * h; p++) if (mainMask[p]) { src[p] = p; queue.push(p); }
+  for (let qi = 0; qi < queue.length; qi++) {
+    const q = queue[qi], x = q % w, y = (q / w) | 0;
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+      const p = yy * w + xx;
+      if (src[p] < 0 && fusedMask[p]) { src[p] = src[q]; queue.push(p); }
+    }
+  }
+  for (let p = 0; p < w * h; p++) if (fusedMask[p] && !mainMask[p] && src[p] >= 0) {
+    out[p * 4] = rgba[src[p] * 4]; out[p * 4 + 1] = rgba[src[p] * 4 + 1]; out[p * 4 + 2] = rgba[src[p] * 4 + 2];
+  }
+  return out;
+}
+
+const api = { inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
