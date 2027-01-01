@@ -89,7 +89,7 @@ async function saveProjectNow(stage) {
 function autosave(stage) {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    saveChain = saveChain.then(() => saveProjectNow(stage)).catch(e => console.warn('autosave', e));
+    saveChain = saveChain.then(() => saveProjectNow(stage)).then(() => syncProjectToServer()).catch(e => console.warn('autosave', e));
   }, 350);
 }
 async function openProject(p, target) {
@@ -957,3 +957,139 @@ addEventListener('error', e => { try { toast('حدث خطأ بسيط — الص�
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   addEventListener('load', () => setTimeout(() =>
     navigator.serviceWorker.register('sw.js').catch(() => {}), 1500));
+
+/* ---------- v1.3.0: free home server on Ahmed's own PC ----------
+   Projects still save instantly on the phone first; then they sync to
+   Ahmed's computer (no paid cloud, no subscription). High-grid mesh
+   generation runs there as a queued job with live progress. If the PC
+   is off, the phone keeps working fully offline. */
+const SERVER_URL = localStorage.getItem('spcam3d-server') ||
+  'https://cfo-ahmedsbraa.tail4a1e1b.ts.net:8443';
+let serverToken = localStorage.getItem('spcam3d-token');
+if (!serverToken) {
+  serverToken = 'dev-' + Array.from(crypto.getRandomValues(new Uint8Array(18)),
+    b => b.toString(16).padStart(2, '0')).join('');
+  localStorage.setItem('spcam3d-token', serverToken);
+}
+let serverOnline = false, lastSyncHash = '';
+async function serverFetch(path, opts) {
+  const r = await fetch(SERVER_URL + path, Object.assign({}, opts, {
+    headers: Object.assign({ 'Content-Type': 'application/json', 'X-Spcam-Token': serverToken },
+      (opts && opts.headers) || {})
+  }));
+  if (!r.ok) throw new Error('server ' + r.status);
+  return r.json();
+}
+async function blobB64(blob) {
+  if (!blob) return null;
+  const u8 = new Uint8Array(await blob.arrayBuffer());
+  return bytesToB64(u8);
+}
+async function checkServer(announce) {
+  const el = $('server-status');
+  try {
+    const h = await serverFetch('/health');
+    serverOnline = true;
+    const eng = h.engines && h.engines.triposr && h.engines.triposr.available
+      ? ' + TripoSR' : '';
+    if (el) el.textContent = '✅ كمبيوترك متصل — خادم SpCam3d v' + h.version +
+      ' مجاناً، محرك الشبكة العالية جاهز' + eng + (h.queue ? '، في الطابور ' + h.queue : '');
+    if (announce) toast('كمبيوترك متصل ✅ التوليد العالي مجاني');
+    return h;
+  } catch (e) {
+    serverOnline = false;
+    if (el) el.textContent = '⚠️ كمبيوترك غير متاح الآن — البرنامج يعمل كاملاً على هاتفك، وستتم المزامنة عند عودته.';
+    if (announce) toast('الكمبيوتر غير متاح الآن — عملك محفوظ على هاتفك');
+    return null;
+  }
+}
+async function syncProjectToServer() {
+  if (!img || !currentProjectId) return;
+  const hash = currentProjectId + ':' + (mask ? mask.reduce((a, v) => a + v, 0) : 0) +
+    ':' + JSON.stringify(settings);
+  if (hash === lastSyncHash) return;
+  try {
+    const photo = await canvasBlob(img.canvas, 'image/jpeg', 0.9);
+    const pc = $('piece-canvas');
+    const piece = mask && pc && pc.width === img.w ? await canvasBlob(pc, 'image/png') : null;
+    await serverFetch('/api/projects', { method: 'POST', body: JSON.stringify({
+      id: currentProjectId, name: currentProjectName, updated: Date.now(),
+      stage: mesh ? 'mesh' : mask ? 'seg' : 'photo', w: img.w, h: img.h,
+      photo: await blobB64(photo), piece: await blobB64(piece),
+      mask: mask ? bytesToB64(mask) : null,
+      posPoints, negPoints, settings, meshStats: mesh ? mesh.stats : null
+    }) });
+    lastSyncHash = hash; serverOnline = true;
+  } catch (e) { serverOnline = false; }
+}
+async function pullServerProjects() {
+  try {
+    const { projects } = await serverFetch('/api/projects');
+    let added = 0;
+    const local = await idbAll() || [];
+    for (const p of projects) {
+      if (local.some(q => q.id === p.id && q.updated >= p.updated)) continue;
+      const full = await serverFetch('/api/projects/' + p.id);
+      const toBlob = (b64, type) => b64 ? new Blob(
+        [Uint8Array.from(atob(b64), c => c.charCodeAt(0))], { type }) : null;
+      await idbPut({ id: p.id, name: p.name, created: p.id, updated: p.updated,
+        stage: p.stage, w: p.w, h: p.h,
+        photoBlob: toBlob(full.photo, 'image/jpeg'),
+        pieceBlob: toBlob(full.piece, 'image/png'),
+        thumb: full.thumb ? 'data:image/jpeg;base64,' + full.thumb : '',
+        mask: full.mask ? Uint8Array.from(atob(full.mask), c => c.charCodeAt(0)) : null,
+        posPoints: p.posPoints || [], negPoints: p.negPoints || [],
+        settings: p.settings || {}, meshStats: p.meshStats || null });
+      added++;
+    }
+    toast(added ? 'جُلب ' + added + ' مشروع من كمبيوترك ✅' : 'مشاريع كمبيوترك محدّثة عندك ✅');
+    await renderProjects(); show('scr-projects');
+  } catch (e) { toast('تعذّر جلب مشاريع الكمبيوتر — تأكد أنه يعمل'); }
+}
+async function serverGenerate() {
+  if (!img || !mask) return toast('افصل القطعة أولاً');
+  await saveProjectNow('mesh'); await syncProjectToServer();
+  const box = $('job-box'); box.style.display = 'block';
+  $('job-files').innerHTML = '';
+  const setJob = (pct, stage) => {
+    $('job-bar').style.width = pct + '%';
+    $('job-pct').textContent = pct + '%';
+    $('job-stage').textContent = stage;
+  };
+  setJob(2, 'إرسال المهمة إلى كمبيوترك…');
+  try {
+    const pc = $('piece-canvas');
+    const piece = pc && pc.width === img.w ? await canvasBlob(pc, 'image/png') : null;
+    const { job } = await serverFetch('/api/jobs', { method: 'POST', body: JSON.stringify({
+      projectId: currentProjectId, w: img.w, h: img.h,
+      rgba: bytesToB64(new Uint8Array(img.rgba.buffer, img.rgba.byteOffset, img.rgba.byteLength)),
+      mask: bytesToB64(mask), points: posPoints,
+      piece: await blobB64(piece),
+      settings: Object.assign({}, settings, { grid: Math.max(220, settings.grid || 220) })
+    }) });
+    for (;;) {
+      await sleep(400);
+      const { job: j } = await serverFetch('/api/jobs/' + job.id);
+      setJob(j.progress, j.stage);
+      if (j.status === 'done') {
+        const st = j.result.stats;
+        setJob(100, 'اكتمل على كمبيوترك في ' + j.result.seconds + ' ثانية ✅' +
+          (st ? ' — ' + st.sizeMM.map(v => v.toFixed(1)).join('×') + ' مم، ' +
+            st.triangles.toLocaleString('ar') + ' مثلثاً، مغلق تماماً' : ''));
+        $('job-files').innerHTML = Object.keys(j.result.files).map(fmt =>
+          '<a class="btn small alt" style="text-decoration:none" href="' + SERVER_URL +
+          '/api/files/' + currentProjectId + '/model.' + fmt + '?token=' + serverToken +
+          '">⬇️ ' + fmt.toUpperCase() + '</a>').join('');
+        toast('المجسّم العالي جاهز على كمبيوترك ✅');
+        return;
+      }
+      if (j.status === 'error') { setJob(j.progress, '⚠️ ' + j.stage); return; }
+    }
+  } catch (e) {
+    setJob(0, '⚠️ كمبيوترك غير متاح الآن — مجسّم الهاتف جاهز للتصدير كالمعتاد، وأعد المحاولة عند تشغيله.');
+  }
+}
+if ($('btn-server-check')) $('btn-server-check').onclick = () => checkServer(true);
+if ($('btn-server-pull')) $('btn-server-pull').onclick = pullServerProjects;
+if ($('btn-server-gen')) $('btn-server-gen').onclick = serverGenerate;
+checkServer(false);

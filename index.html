@@ -55,7 +55,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
     <button class="btn" id="btn-camera">📷 تصوير مباشر بكاميرا الجوال</button>
     <button class="btn alt" id="btn-gallery">🖼️ اختيار صورة من الجوال</button>
     <button class="btn ghost" id="btn-projects">🗂️ مشاريعي</button>
-    <p class="note">ضع القطعة (ترس، مفتاح، أي قطعة) في يدك أو على سطح، وصوّرها من الأعلى بإضاءة جيدة. سيفصل البرنامج القطعة عن اليد والخلفية تلقائياً، ثم يحوّلها إلى مجسّم ناعم قابل للتدوير باللمس والتصدير للطابعة. كل المعالجة على جهازك، ولا تُرفع صورك لأي مكان.</p>
+    <p class="note">ضع القطعة (ترس، مفتاح، أي قطعة) في يدك أو على سطح، وصوّرها من الأعلى بإضاءة جيدة. سيفصل البرنامج القطعة عن اليد والخلفية تلقائياً، ثم يحوّلها إلى مجسّم ناعم قابل للتدوير باللمس والتصدير للطابعة. المعالجة على جهازك، ومشاريعك تُزامَن أيضاً مع كمبيوترك الخاص مجاناً لتوليد أدق وحفظ إضافي.</p>
   </div>
   <div class="card" id="resume-card" style="display:none">
     <b>↩️ استكمل مشروعك</b>
@@ -63,6 +63,11 @@ video#cam{width:100%;border-radius:14px;background:#000}
     <button class="btn alt" id="btn-resume">استكمل مشروعك من حيث توقفت</button>
     <p class="note">صورك ومشاريعك تُحفظ فوراً تلقائياً على جهازك، حتى لو أُغلق البرنامج فجأة.</p>
   </div>
+  <div class="card"><b>🖥️ خادم كمبيوتري المجاني</b>
+    <p class="note" id="server-status">جارٍ فحص اتصال كمبيوترك…</p>
+    <div class="row"><button class="btn ghost small" id="btn-server-check">فحص الاتصال</button>
+    <button class="btn ghost small" id="btn-server-pull">⬇️ جلب مشاريع الكمبيوتر</button></div>
+    <p class="note">مشاريعك تُحفظ على هاتفك فوراً وتُزامَن مع كمبيوترك، والتوليد العالي يتم عليه مجاناً دون أي اشتراك.</p></div>
   <div class="card note">💡 <b>للأبعاد الحقيقية:</b> صورة واحدة لا تعرف المقاس وحدها. ضع بطاقة بنكية (85.6 مم) أو مسطرة بجانب القطعة، أو أدخل عرض القطعة الحقيقي بالمليمتر في شاشة المجسّم فيُضبط المقاس عليه بدقة.</div>
 </section>
 
@@ -151,6 +156,10 @@ video#cam{width:100%;border-radius:14px;background:#000}
       <button class="btn small ghost" data-export="ply">PLY</button>
       <button class="btn small ghost" data-export="glb">GLB</button>
     </div>
+    <button class="btn alt" id="btn-server-gen">🖥️ توليد عالٍ على كمبيوتري مجاناً</button>
+    <div id="job-box" style="display:none"><label>تقدم التوليد على الكمبيوتر <span id="job-pct">0%</span></label>
+    <div style="background:#0005;border-radius:8px;height:14px;overflow:hidden"><div id="job-bar" style="background:#0dcaf0;height:100%;width:0%"></div></div>
+    <p class="note" id="job-stage"></p><div class="row" id="job-files"></div></div>
     <button class="btn" id="btn-print">🖨️ إرسال لبرنامج التقطيع / الطابعة (STL)</button>
     <button class="btn ghost small" id="btn-save-proj">💾 حفظ في مشاريعي</button>
     <button class="btn ghost small" id="btn-back-seg">رجوع للفصل</button>
@@ -162,7 +171,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v1.2.1 — للمبرمج: أحمد صبره 2027</footer>
+<footer>SpCam3d v1.3.0 — للمبرمج: أحمد صبره 2027</footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>
