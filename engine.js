@@ -994,6 +994,189 @@ function stripBackgroundSwallow(mask, rgba, w, h, points) {
   return out;
 }
 
+
+/* ---------- v2.3.0: table plane around a slim vertical transparent piece ----------
+   Ahmed's lighter video: the mask swallowed the tabletop and a yellow
+   object as wide horizontal wings around a slim red transparent lighter,
+   connected at the base, so detached/white-background rules could not
+   remove them. A slim vertical core (narrow rows around the pointed axis,
+   tall bbox) with much wider rows is suspect: far-from-axis table-like
+   pixels (grey/brown low-saturation tabletop, yellow objects) in those
+   wide rows are table plane, not piece. Dark metal/black arms and
+   saturated red/orange piece colours are always protected, so the black
+   phone holder keeps its wide clamp arms. The transparent body between
+   the saturated head and base is completed inside the core width. */
+function hueSat(r, g, b) {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  const sat = mx === 0 ? 0 : d / mx;
+  let hue = 0;
+  if (d > 0) {
+    if (mx === r) hue = 60 * (((g - b) / d) % 6);
+    else if (mx === g) hue = 60 * ((b - r) / d + 2);
+    else hue = 60 * ((r - g) / d + 4);
+    if (hue < 0) hue += 360;
+  }
+  return { hue, sat, lum: 0.299 * r + 0.587 * g + 0.114 * b };
+}
+function pieceColourProtected(r, g, b) {
+  const { hue, sat, lum } = hueSat(r, g, b);
+  if (lum < 52) return true; // black/dark metal arms, nut, pole (holder)
+  if (sat > 0.36 && (hue < 30 || hue > 332)) return true; // red/orange piece
+  return false;
+}
+function tablePlaneInfo(mask, rgba, w, h, points) {
+  const empty = { frac: 0, slim: false, coreW: 0, axis: 0, maxW: 0, wingArea: 0, drop: null };
+  if (!mask || !rgba) return empty;
+  let area = 0, minY = h, maxY = -1;
+  const colOcc = new Int32Array(w);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (mask[y * w + x]) {
+    area++; colOcc[x]++; if (y < minY) minY = y; if (y > maxY) maxY = y;
+  }
+  if (!area || maxY < 0) return empty;
+  let axis;
+  if (points && points.length) axis = points.reduce((s2, pt) => s2 + pt.x * w, 0) / points.length;
+  else { axis = 0; for (let x = 1; x < w; x++) if (colOcc[x] > colOcc[axis]) axis = x; }
+  // refine axis to the saturated piece column centre: a tap point can sit
+  // off-centre on the transparent body (Ahmed's point 1)
+  {
+    let sx = 0, sn = 0;
+    for (let y = minY; y <= maxY; y++) for (let x = 0; x < w; x++) {
+      if (!mask[y * w + x] || Math.abs(x - axis) > w * 0.16) continue;
+      const i = (y * w + x) * 4;
+      const { hue, sat, lum } = hueSat(rgba[i], rgba[i + 1], rgba[i + 2]);
+      if (sat > 0.36 && (hue < 30 || hue > 332) && lum >= 52) { sx += x; sn++; }
+    }
+    if (sn > 0.004 * w * h) axis = 0.80 * axis + 0.20 * (sx / sn);
+  }
+  const ax = Math.max(0, Math.min(w - 1, Math.round(axis)));
+  // width of the mask segment containing (or nearest to) the axis, per row
+  const widths = [], rowWide = new Int16Array(h);
+  let maxW = 0;
+  for (let y = minY; y <= maxY; y++) {
+    let x0 = ax, x1 = ax;
+    if (!mask[y * w + ax]) { // nearest mask pixel to axis within a small gap
+      let found = -1;
+      for (let d = 1; d <= Math.max(4, w * 0.03) && found < 0; d++) {
+        if (ax - d >= 0 && mask[y * w + ax - d]) found = ax - d;
+        else if (ax + d < w && mask[y * w + ax + d]) found = ax + d;
+      }
+      if (found < 0) continue;
+      x0 = x1 = found;
+    }
+    while (x0 > 0 && mask[y * w + x0 - 1]) x0--;
+    while (x1 < w - 1 && mask[y * w + x1 + 1]) x1++;
+    const wd = x1 - x0 + 1;
+    widths.push(wd); if (wd > maxW) maxW = wd;
+    rowWide[y] = wd; // temporarily store width
+  }
+  if (widths.length < 12) return empty;
+  const sorted = [...widths].sort((a, b) => a - b);
+  const bboxH = maxY - minY + 1;
+  // core width from the head rows above the table wings too: wings can
+  // span most of the height (Ahmed's lighter), inflating row percentiles
+  const headWidths = [];
+  for (let y = minY; y <= minY + 0.22 * bboxH; y++) if (rowWide[y]) headWidths.push(rowWide[y]);
+  headWidths.sort((a, b) => a - b);
+  const headW = headWidths.length ? headWidths[Math.floor(headWidths.length / 2)] : sorted[0];
+  // saturated head/base width is the truest core width of a transparent
+  // coloured piece, whatever the wings do to row widths
+  const satWidths = [];
+  for (let y = minY; y <= maxY; y++) {
+    let lo = -1, hi = -1;
+    for (let x = 0; x < w; x++) {
+      if (!mask[y * w + x] || Math.abs(x - axis) > w * 0.16) continue;
+      const i = (y * w + x) * 4;
+      const { hue, sat, lum } = hueSat(rgba[i], rgba[i + 1], rgba[i + 2]);
+      if (sat > 0.36 && (hue < 30 || hue > 332) && lum >= 52) {
+        if (lo < 0) lo = x;
+        hi = x;
+      }
+    }
+    if (lo >= 0 && hi - lo + 1 >= 4) satWidths.push(hi - lo + 1);
+  }
+  satWidths.sort((a, b) => a - b);
+  const satW = satWidths.length >= 8 ? satWidths[Math.floor(satWidths.length * 0.75)] * 1.55 : Infinity;
+  const coreW = Math.max(4, Math.min(sorted[Math.floor(sorted.length * 0.30)], headW, satW));
+  let wideRows = 0;
+  for (let y = minY; y <= maxY; y++) {
+    const wd = rowWide[y];
+    rowWide[y] = wd > 2.4 * coreW ? 1 : 0;
+    if (rowWide[y]) wideRows++;
+  }
+  const narrowRows = widths.filter(wd => wd <= 1.5 * coreW).length;
+  // saturated red/orange column near the axis spanning head-to-base is
+  // strong evidence of a slim transparent piece (the lighter), even when
+  // table wings span most rows
+  let satTop = -1, satBot = -1;
+  for (let y = minY; y <= maxY; y++) for (let x = 0; x < w; x++) {
+    if (!mask[y * w + x] || Math.abs(x - axis) > Math.max(coreW, w * 0.10)) continue;
+    const i = (y * w + x) * 4;
+    const { hue, sat, lum } = hueSat(rgba[i], rgba[i + 1], rgba[i + 2]);
+    if (sat > 0.36 && (hue < 30 || hue > 332) && lum >= 52) {
+      if (satTop < 0) satTop = y;
+      satBot = y;
+    }
+  }
+  const satSpan = satTop >= 0 ? (satBot - satTop + 1) / bboxH : 0;
+  // a round gear also has narrow top/bottom rows, but most of its rows are
+  // wide; a slim lighter is narrow in most rows with table wings in a few,
+  // or carries the saturated head-to-base column above
+  const slim = bboxH > 2.1 * coreW && maxW > 2.6 * coreW &&
+    wideRows > 0.12 * widths.length &&
+    ((wideRows < 0.48 * widths.length && narrowRows > 0.48 * widths.length) ||
+     (satSpan > 0.45 && wideRows < 0.78 * widths.length));
+  if (!slim) return { ...empty, coreW, axis, maxW, satSpan, wideRows, narrowRows, rows: widths.length, bboxH, minY, maxY };
+  const drop = new Uint8Array(w * h);
+  let wingArea = 0;
+  const coreHalf = coreW * 0.72, clipHalf = coreW * 0.98;
+  for (let y = minY; y <= maxY; y++) for (let x = 0; x < w; x++) {
+    const p = y * w + x;
+    if (!mask[p]) continue;
+    const dist = Math.abs(x - axis);
+    if (dist <= coreHalf) continue;
+    const i = p * 4, r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    if (pieceColourProtected(r, g, b)) continue;
+    const { hue, sat, lum } = hueSat(r, g, b);
+    const yellowObj = hue >= 32 && hue <= 82 && sat > 0.32 && lum > 65;
+    const tableTop = sat < 0.34 && lum >= 42 && lum <= 212;
+    const lowerPlane = y > minY + 0.32 * bboxH;
+    if ((rowWide[y] || lowerPlane) && (yellowObj || tableTop || dist > clipHalf)) {
+      drop[p] = 1; wingArea++;
+    }
+  }
+  return { frac: wingArea / area, slim, coreW, axis, maxW, wingArea, drop,
+    minY, maxY, bboxH };
+}
+function stripTablePlane(mask, rgba, w, h, points) {
+  const info = tablePlaneInfo(mask, rgba, w, h, points);
+  // after wings are stripped the mask is no longer wide, but the
+  // transparent body still needs completion between head and base
+  const completeOnly = !info.slim && info.satSpan > 0.45 && info.bboxH > 2.1 * info.coreW;
+  if (!info.slim && !completeOnly) return mask;
+  const out = Uint8Array.from(mask);
+  if (info.drop) for (let p = 0; p < w * h; p++) if (info.drop[p]) out[p] = 0;
+  // complete the transparent body: saturated head + base near the axis
+  // with a missing/narrow middle (see-through plastic SAM dropped)
+  const { axis, coreW, minY, maxY, bboxH } = info;
+  let satTop = -1, satBot = -1;
+  for (let y = minY; y <= maxY; y++) for (let x = 0; x < w; x++) {
+    if (Math.abs(x - axis) > coreW * 0.8) continue;
+    const i = (y * w + x) * 4;
+    const { hue, sat, lum } = hueSat(rgba[i], rgba[i + 1], rgba[i + 2]);
+    if (sat > 0.36 && (hue < 30 || hue > 332) && lum >= 52) {
+      if (satTop < 0) satTop = y;
+      satBot = y;
+    }
+  }
+  if (satTop >= 0 && satBot - satTop > 0.5 * bboxH) {
+    const half = Math.max(2, Math.round(coreW * 0.50));
+    for (let y = satTop; y <= satBot; y++)
+      for (let x = Math.max(0, Math.round(axis) - half); x <= Math.min(w - 1, Math.round(axis) + half); x++)
+        out[y * w + x] = 1;
+  }
+  return out;
+}
+
 /* Quality gate: a tiny dark fragment or a hand-filled blob must not pass. */
 function maskQuality(mask, rgba, w, h, opts) {
   opts = opts || {};
@@ -1029,14 +1212,17 @@ function maskQuality(mask, rgba, w, h, opts) {
   // v1.8.0: large connected white/background area inside mask = refused
   const bgSwallowFrac = backgroundSwallowInfo(mask, rgba, w, h, pts).frac;
   if (bgSwallowFrac > 0.08) reasons.push('bg-swallow');
+  // v2.3.0: wide table plane around a slim vertical piece = refused
+  const tableFrac = tablePlaneInfo(mask, rgba, w, h, pts).frac;
+  if (tableFrac > 0.10) reasons.push('table-plane');
   let score = 1 - Math.abs(Math.log(Math.max(st.cov, 1e-4) / 0.16)) * 0.35
     - 2.2 * handFrac - 1.1 * skinFrac + 0.35 * contains
     + 0.25 * st.largestFrac + 0.2 * Math.min(st.solidity * 2, 1)
-    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 2.0 * bgSwallowFrac - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
+    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 2.0 * bgSwallowFrac - 2.2 * tableFrac - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
   if (opts.iou != null) score += 0.5 * opts.iou;
   return { ok: reasons.length === 0, reasons, score, cov: st.cov, skinFrac,
     handFrac, contains, solidity: st.solidity, comps: st.comps,
-    largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac };
+    largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac, tableFrac };
 }
 /* ---------- v1.1.1: fingers/skin never inside the piece ----------
    Ahmed saw finger parts inside the lighter/tool masks. Skin is now
@@ -1243,6 +1429,7 @@ function refineMask(mask, rgba, w, h, opts) {
   // closing can bridge it to the piece
   mask = dropDetachedComponents(mask, w, h, opts.points);
   mask = stripBackgroundSwallow(mask, rgba, w, h, opts.points); // v1.8.0 connected white bg
+  mask = stripTablePlane(mask, rgba, w, h, opts.points); // v2.3.0 table wings round slim piece
   // v1.1.1: fingers/skin out first, always (dilated hand + dilated skin)
   let m = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
   m = dropDetachedComponents(m, w, h, opts.points);
@@ -1340,6 +1527,7 @@ function refineMask(mask, rgba, w, h, opts) {
   m = dropDetachedComponents(m, w, h, opts.points);
   m = stripBackgroundSwallow(m, rgba, w, h, opts.points); // v1.8.0 final guarantee
   for (let p = 0; p < w * h; p++) if (distOut[p] > bandPx) m[p] = 0;
+  m = stripTablePlane(m, rgba, w, h, opts.points); // v2.3.0 final: no table plane, transparent body complete
   return m;
 }
 /* Auto multi-part prompts: salient minus skin minus hand, distance peaks
@@ -1919,7 +2107,7 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);

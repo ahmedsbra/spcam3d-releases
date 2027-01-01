@@ -202,7 +202,7 @@ async function renderProjects() {
 }
 async function checkResume() {
   try {
-    // v2.2.0: after an automatic update reload, reopen the exact
+    // v2.3.0: after an automatic update reload, reopen the exact
     // project/screen that was saved before updating.
     let afterUpdate = null;
     try { afterUpdate = JSON.parse(localStorage.getItem('spcam3d-after-update') || 'null'); } catch (e) {}
@@ -212,10 +212,10 @@ async function checkResume() {
       const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
       if (p) {
         await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
-        toast('حُدّث البرنامج إلى v2.2.0 ✅ واستُرجع مشروعك كما كان');
+        toast('حُدّث البرنامج إلى v2.3.0 ✅ واستُرجع مشروعك كما كان');
         return;
       }
-      toast('حُدّث البرنامج إلى v2.2.0 ✅');
+      toast('حُدّث البرنامج إلى v2.3.0 ✅');
     }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
@@ -1996,7 +1996,7 @@ if ($('btn-server-pull')) $('btn-server-pull').onclick = pullServerProjects;
 if ($('btn-server-gen')) $('btn-server-gen').onclick = () => serverGenerate(false);
 if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) el.textContent='وضع الاسترجاع الآمن: لا نماذج ولا خادم — مشاريعك المحفوظة فقط.'; }
 
-/* ---------- v2.2.0: automatic update when a release is published ----------
+/* ---------- v2.3.0: automatic update when a release is published ----------
    Ahmed: «اجعل البرنامج يحدث عند نشر التحديث». The open PWA checks
    version.json (no-store) on open, every 2 minutes, and whenever the
    app returns to the foreground. A newer version reloads the app by
@@ -2005,7 +2005,7 @@ if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) e
    running, or a PC generation job is in flight. The project and the
    current screen are saved first and restored after the reload.
    Android keeps its native silent APK update, so file:// is skipped. */
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 let pendingUpdateVersion = '', updateApplying = false;
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
 function isNewerVersion(a, b) {
