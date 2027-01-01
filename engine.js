@@ -1509,7 +1509,39 @@ function inpaintAddedColors(rgba, mainMask, fusedMask, w, h) {
   return out;
 }
 
-const api = { inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+/* v1.7.0 iPhone subject lift: PNG transparency IS the golden mask.
+   Alpha>=128 is piece, alpha<128 is background — no AI re-segmentation
+   that could distort Apple's clean cut. Only feather-edge cleanup:
+   drop specks (<0.05% and not the largest part) and fill pinholes
+   (<=0.02% of image); real voids between clamp arms stay open. */
+function alphaMask(rgba, w, h) {
+  const n = w * h, mask = new Uint8Array(n);
+  let transparent = 0, semi = 0;
+  for (let p = 0; p < n; p++) {
+    const a = rgba[p * 4 + 3];
+    if (a < 128) { transparent++; if (a > 8) semi++; }
+    else { mask[p] = 1; if (a < 247) semi++; }
+  }
+  const transparentRatio = transparent / n;
+  if (transparentRatio < 0.01) return { mask: null, hasAlpha: false, coverage: 0, transparentRatio };
+  const { label, comps } = components(mask, w, h);
+  const largest = comps.reduce((m, c) => Math.max(m, c.size), 0);
+  const speckMax = Math.max(12, n * 0.0005);
+  for (const c of comps) if (c.size < speckMax && c.size < largest)
+    for (let p = 0; p < n; p++) if (label[p] === c.id) mask[p] = 0;
+  // fill pinholes only: background components not touching border, tiny
+  const inv = new Uint8Array(n);
+  for (let p = 0; p < n; p++) inv[p] = mask[p] ? 0 : 1;
+  const bg = components(inv, w, h);
+  const holeMax = Math.max(8, n * 0.0002);
+  for (const c of bg.comps)
+    if (!c.borderN && c.size <= holeMax)
+      for (let p = 0; p < n; p++) if (bg.label[p] === c.id) mask[p] = 1;
+  let count = 0; for (let p = 0; p < n; p++) count += mask[p];
+  return { mask, hasAlpha: true, coverage: count / n, transparentRatio, semiRatio: semi / n };
+}
+
+const api = { alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>SpCam3d — صورة إلى مجسّم ثلاثي الأبعاد</title>
 <meta name="theme-color" content="#0b5ed7">
-<link rel="manifest" href="manifest.json?v=1.6.0">
+<link rel="manifest" href="manifest.json?v=1.7.0">
 <link rel="icon" href="icon-192.png">
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -51,7 +51,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
 </head>
 <body>
 <div id="upd"></div>
-<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v1.6.0</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
+<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v1.7.0</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
 <main>
 <!-- HOME -->
 <section id="scr-home" class="screen on">
@@ -60,6 +60,19 @@ video#cam{width:100%;border-radius:14px;background:#000}
     <button class="btn alt" id="btn-gallery">🖼️ اختيار صورة من الجوال</button>
     <button class="btn alt" id="btn-video">🎥 فيديو دائري حول القطعة (مجسّم حقيقي)</button>
     <button class="btn alt" id="btn-multi-photos">🖼️🖼️ صور متعددة من زوايا مختلفة</button>
+    <button class="btn" id="btn-iphone-cut">✂️ قصّ آيفون — الصق القطعة المقصوصة</button>
+    <div id="iphone-cut-guide" style="display:none;background:#0003;border-radius:12px;padding:12px;margin:8px 0">
+      <b>✂️ قصّ آيفون (رفع الموضوع) — الأدق</b>
+      <p class="note">١) افتح صورتك في تطبيق «الصور» واضغط مطولاً على القطعة حتى تلمع.<br>
+      ٢) اختر «نسخ» — آيفون يقصّ القطعة وحدها بخلفية شفافة.<br>
+      ٣) ارجع هنا واضغط زر اللصق، أو الصق في أي مكان بالبرنامج، أو اختر ملف PNG المقصوص.<br>
+      سيستعمل البرنامج شفافية القصّ قناعاً ذهبياً مباشرة دون إعادة فصل قد تشوّهه، ويحفظه في مشاريعك. كررها من زوايا مختلفة لبناء مجسّم حقيقي.</p>
+      <button class="btn alt small" id="btn-paste-cut">📋 الصق القطعة المنسوخة الآن</button>
+      <div class="row">
+        <button class="btn ghost small" id="btn-cut-file">🖼️ اختيار PNG مقصوص</button>
+        <button class="btn ghost small" id="btn-cut-multi">✂️✂️ قصّات من زوايا متعددة</button>
+      </div>
+    </div>
     <button class="btn ghost" id="btn-projects">🗂️ مشاريعي</button>
     <p class="note">ضع القطعة (ترس، مفتاح، أي قطعة) في يدك أو على سطح، وصوّرها من الأعلى بإضاءة جيدة. سيفصل البرنامج القطعة عن اليد والخلفية تلقائياً، ثم يحوّلها إلى مجسّم ناعم قابل للتدوير باللمس والتصدير للطابعة. الأدق: فيديو دائري بطيء حول القطعة أو صور من زوايا متعددة، فيبني البرنامج العمق والظهر من كل الزوايا لا من صورة واحدة، ويحفظ الصور والمجسّم في مشاريعك فوراً. المعالجة على جهازك، ومشاريعك تُزامَن أيضاً مع كمبيوترك الخاص مجاناً.</p>
   </div>
@@ -198,16 +211,18 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v1.6.0 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
+<footer>SpCam3d v1.7.0 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>
 <input type="file" id="file-video" accept="video/*" hidden>
 <input type="file" id="file-multi" accept="image/*" multiple hidden>
+<input type="file" id="file-cut" accept="image/png,image/webp,image/*" hidden>
+<input type="file" id="file-cut-multi" accept="image/png,image/webp,image/*" multiple hidden>
 <input type="file" id="file-cam" accept="image/*" capture="environment" hidden>
 <div id="boot-err" style="display:none;background:#7a1020;color:#fff;border-radius:12px;padding:14px;margin:12px;font-size:15px;line-height:1.7"></div>
 <script>window.addEventListener('error',function(e){var d=document.getElementById('boot-err');if(d&&!window.__spcamReady){d.style.display='block';d.textContent='تعذّر بدء البرنامج على هذا المتصفح. أغلق الصفحة وافتح الرابط من جديد، وإن تكرر فامسح بيانات الموقع من إعدادات Safari ثم افتحه.';}});</script>
-<script src="engine.js?v=1.6.0"></script>
-<script src="app.js?v=1.6.0"></script>
+<script src="engine.js?v=1.7.0"></script>
+<script src="app.js?v=1.7.0"></script>
 </body>
 </html>

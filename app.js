@@ -81,11 +81,11 @@ async function saveProjectNow(stage) {
     id: currentProjectId, name: currentProjectName,
     created: currentProjectId, updated: Date.now(), stage: stage || (mask ? 'seg' : 'photo'),
     w: img.w, h: img.h,
-    photoBlob: await canvasBlob(img.canvas, 'image/jpeg', 0.9),
+    photoBlob: img.golden ? await canvasBlob(img.canvas, 'image/png') : await canvasBlob(img.canvas, 'image/jpeg', 0.9), golden: !!img.golden,
     pieceBlob, thumb: thumbCv.toDataURL('image/jpeg', 0.7),
     mask: mask ? Uint8Array.from(mask) : null,
     posPoints: posPoints.map(q => ({ ...q })), negPoints: negPoints.map(q => ({ ...q })),
-    extraPhotos: extraPhotos.map(e => ({ blob: e.blob, angleDeg: e.angleDeg })),
+    extraPhotos: extraPhotos.map(e => ({ blob: e.blob, angleDeg: e.angleDeg, golden: !!e.golden })),
     settings: { ...settings },
     meshStats: mesh ? mesh.stats : null
   };
@@ -238,7 +238,8 @@ async function loadImageSource(source) {
   const ctx = cv.getContext('2d'); ctx.drawImage(cur, 0, 0, w, h);
   if (cur.close) cur.close();
   const rgba = ctx.getImageData(0, 0, w, h).data;
-  return { rgba, w, h, canvas: cv };
+  const alpha = E.alphaMask(rgba, w, h); // v1.7.0 iPhone cutout?
+  return { rgba, w, h, canvas: cv, golden: alpha.hasAlpha ? alpha : null };
 }
 async function restoreExtraDepths() {
   // v1.6.0: angle photos are saved in the project; their depth/mask are
@@ -268,7 +269,7 @@ async function onPhoto(file, isExtra) {
       extraDepths.push({ d: resizeDepth(d, loaded.w, loaded.h, img.w, img.h),
         mask: E.resizeMaskNearest(m, loaded.w, loaded.h, img.w, img.h), w: img.w, h: img.h,
         angle: currentAngle, angleDeg });
-      try { extraPhotos.push({ blob: await canvasBlob(loaded.canvas, 'image/jpeg', 0.88), angleDeg }); } catch (e) {}
+      try { extraPhotos.push({ blob: loaded.golden ? await canvasBlob(loaded.canvas, 'image/png') : await canvasBlob(loaded.canvas, 'image/jpeg', 0.88), angleDeg, golden: !!loaded.golden }); } catch (e) {}
       await saveProjectNow('seg').catch(() => {}); // angle photo saved instantly
       autosave('seg');
       toast('أُضيفت زاوية «' + angleLabel(currentAngle) + '» لتحسين العمق (' + extraDepths.length + ')');
@@ -612,6 +613,15 @@ function mergeNegatives(base, extra, points) {
 let lastSegMs = 0;
 async function segmentImage(image, seed, job) {
   const _t0 = performance.now(); samPerPoint = false;
+  // v1.7.0: iPhone cutout transparency is the golden mask — use it
+  // directly, never re-segment and risk distorting Apple's clean cut.
+  if (image.golden && image.golden.mask) {
+    segQuality = { ok: true, score: 1, reasons: [], golden: true,
+      coverage: image.golden.coverage };
+    lastSegMs = Math.round(performance.now() - _t0);
+    segProgress(96, '✂️ قصّ آيفون ذهبي — الشفافية قناع الفصل مباشرة ✅');
+    return Uint8Array.from(image.golden.mask);
+  }
   // seed kept for extra-photo depth path: single tap point
   if (seed) { posPoints = [{ x: seed.x / image.w, y: seed.y / image.h }]; }
   const useNativeSam = window.SpCamNative && window.SpCamNative.segmentSAM;
@@ -763,7 +773,7 @@ function drawSeg() {
   $('seg-status').textContent = count <= 200
     ? 'لم أجد قطعة واضحة — المس أجزاء القطعة المقصودة في الصورة.'
     : q && q.ok
-      ? 'تم فصل القطعة عن اليد والخلفية ✅ (' + posPoints.length + ' جزء، ' + (lastSegMs / 1000).toFixed(1) + ' ث) المس جزءاً آخر لإضافته، أو نقطة مرقمة لإزالتها.'
+      ? (img.golden ? '✂️ قصّ آيفون ذهبي ✅ الشفافية قناع الفصل مباشرة بلا إعادة فصل — حوّل إلى مجسّم، أو أضف قصّات زوايا أخرى.' : 'تم فصل القطعة عن اليد والخلفية ✅ (' + posPoints.length + ' جزء، ' + (lastSegMs / 1000).toFixed(1) + ' ث) المس جزءاً آخر لإضافته، أو نقطة مرقمة لإزالتها.')
       : '⚠️ الفصل غير دقيق بعد' + (q && q.reasons.includes('huge') ? ' (القناع ابتلع اليد/الخلفية)' : '') + ' — المس القطعة نفسها فقط، أو احذف جزءاً زائداً. (' + (lastSegMs / 1000).toFixed(1) + ' ث)';
   drawPiece();
   autosave('seg');
@@ -902,6 +912,7 @@ $('btn-undo').onclick = () => {
 };
 $('btn-reanalyze').onclick = async () => {
   if (!img) return;
+  if (img.golden) return toast('✂️ هذا قصّ آيفون ذهبي — لا إعادة فصل حتى لا يتشوّه. عدّل بالفرشاة إن لزم.');
   pushHistory(); posPoints = []; negPoints = []; img._salient = null; img._samEmb = null;
   await resegment();
 };
@@ -1378,6 +1389,49 @@ const viewer = (() => {
 $('btn-reset-view').onclick = () => viewer.reset();
 $('btn-spin').onclick = () => viewer.toggleSpin();
 
+
+/* ---------- v1.7.0 iPhone subject-lift cutout (golden alpha) ---------- */
+async function onCutoutBlob(blob, multi) {
+  if (!blob) return toast('لا صورة في الحافظة — انسخ القطعة من «الصور» أولاً ثم الصق هنا');
+  toast('✂️ وصل قصّ آيفون — الشفافية قناع ذهبي مباشرة…');
+  await onPhoto(blob, false);
+  if (img && img.golden) toast('✂️ قصّ آيفون ذهبي ✅ حُفظ في مشاريعك — حوّل إلى مجسّم أو أضف زوايا مقصوصة');
+  else if (img) toast('الصورة بلا شفافية — فُصلت بالطريقة العادية. للقصّ الذهبي انسخ القطعة بالضغط المطول في «الصور»');
+}
+async function pasteCutout() {
+  try {
+    if (navigator.clipboard && navigator.clipboard.read) {
+      const items = await navigator.clipboard.read();
+      for (const it of items) {
+        const type = it.types.find(t => t.startsWith('image/'));
+        if (type) { await onCutoutBlob(await it.getType(type)); return; }
+      }
+      return toast('الحافظة بلا صورة — اضغط مطولاً على القطعة في «الصور» واختر «نسخ» ثم ارجع والصق');
+    }
+    throw new Error('no clipboard read');
+  } catch (e) {
+    toast('اضغط مطولاً هنا واختر «لصق»، أو اختر ملف PNG المقصوص من الزر أسفله');
+    const g = $('iphone-cut-guide'); if (g) g.style.display = 'block';
+  }
+}
+addEventListener('paste', e => {
+  const items = (e.clipboardData && e.clipboardData.items) || [];
+  for (const it of items) if (it.type && it.type.startsWith('image/')) {
+    e.preventDefault(); onCutoutBlob(it.getAsFile()); return;
+  }
+});
+const _btnCut = $('btn-iphone-cut');
+if (_btnCut) _btnCut.onclick = () => {
+  const g = $('iphone-cut-guide');
+  g.style.display = g.style.display === 'none' ? 'block' : 'none';
+  if (g.style.display === 'block') g.scrollIntoView({ behavior: 'smooth' });
+};
+if ($('btn-paste-cut')) $('btn-paste-cut').onclick = pasteCutout;
+if ($('btn-cut-file')) $('btn-cut-file').onclick = () => $('file-cut').click();
+if ($('btn-cut-multi')) $('btn-cut-multi').onclick = () => $('file-cut-multi').click();
+if ($('file-cut')) $('file-cut').onchange = e => { if (e.target.files[0]) onCutoutBlob(e.target.files[0]); e.target.value = ''; };
+if ($('file-cut-multi')) $('file-cut-multi').onchange = e => { if (e.target.files.length) onMultiPhotos(e.target.files); e.target.value = ''; };
+
 const SAFE_MODE = /[?&]safe=1/.test(location.search);
 if (SAFE_MODE) { show('scr-projects'); renderProjects(); } else checkResume();
 addEventListener('unhandledrejection', e => { try { toast('تعذّرت خطوة — عملك محفوظ في مشاريعي، أعد المحاولة.'); } catch (_) {} });
@@ -1442,7 +1496,7 @@ async function syncProjectToServer() {
     ':' + JSON.stringify(settings);
   if (hash === lastSyncHash) return;
   try {
-    const photo = await canvasBlob(img.canvas, 'image/jpeg', 0.9);
+    const photo = img.golden ? await canvasBlob(img.canvas, 'image/png') : await canvasBlob(img.canvas, 'image/jpeg', 0.9);
     const pc = $('piece-canvas');
     const piece = mask && pc && pc.width > 2 ? await canvasBlob(pc, 'image/png') : null;
     await serverFetch('/api/projects', { method: 'POST', body: JSON.stringify({
