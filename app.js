@@ -32,6 +32,7 @@ let handMask = null, handLandmarks = null, segQuality = null, pieceWhite = false
 /* v2.1.0 assembly preview/history: snapshots of mask+points+angles+
    settings so السابق/التالي and تراجع عن التجسيم never lose photos. */
 let previewMode = false, finalApproved = false;
+let quickMode = false; // v2.4.0 ⚡ صوّر واطبع one-tap
 let asmHistory = [], asmIndex = -1;
 function asmSnapshot(label) {
   if (!img || !mask) return null;
@@ -212,10 +213,10 @@ async function checkResume() {
       const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
       if (p) {
         await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
-        toast('حُدّث البرنامج إلى v2.3.0 ✅ واستُرجع مشروعك كما كان');
+        toast('حُدّث البرنامج إلى v2.4.0 ✅ واستُرجع مشروعك كما كان');
         return;
       }
-      toast('حُدّث البرنامج إلى v2.3.0 ✅');
+      toast('حُدّث البرنامج إلى v2.4.0 ✅');
     }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
@@ -349,9 +350,27 @@ async function onPhoto(file, isExtra) {
     img = loaded; extraDepths = []; extraPhotos = []; posPoints = []; negPoints = []; segHistory = []; asmHistory = []; asmIndex = -1; previewMode = false; finalApproved = false; handMask = null; handLandmarks = null; segQuality = null;
     mask = null; mesh = null; if (!window.__keepProject) { currentProjectId = null; currentProjectName = ''; } window.__keepProject = false;
     show('scr-seg');
-    segStatus('حُفظت صورتك في مشاريعي فوراً ✅ جارٍ فصل القطعة…');
+    segStatus(quickMode ? '⚡ حُفظت صورتك ✅ جارٍ الفصل والتجسيم فوراً…' : 'حُفظت صورتك في مشاريعي فوراً ✅ جارٍ فصل القطعة…');
     await saveProjectNow('photo'); // BEFORE heavy models: crash-safe
     await runSegmentation();
+    if (quickMode) {
+      quickMode = false;
+      const n = mask ? mask.reduce((s, v) => s + v, 0) : 0;
+      if (mask && n > 200 && segQuality && segQuality.ok) {
+        // ⚡ one tap: straight to the touch viewer, no intermediate steps
+        previewMode = false; finalApproved = true;
+        asmPush('⚡ صوّر واطبع');
+        await saveProjectNow('seg').catch(() => {});
+        await freeHeavyModels();
+        show('scr-view'); rebuild(false); viewer.reset(); asmNavLabel();
+        const ps = $('preview-status');
+        if (ps) ps.textContent = '⚡ مجسّمك جاهز من صورة واحدة — لفّه بإصبعك وكبّره بإصبعين، ثم اضغط زر Export الأصفر للطباعة. إن أردت تعديل الفصل: «تراجع عن التجسيم».';
+        toast('⚡ مجسّمك جاهز — لفّه باللمس ثم Export');
+        checkServer(false).then(h => { if (h && serverVersion >= '1.5.0') serverGenerate(true); }).catch(() => {});
+      } else {
+        toast('⚠️ الفصل غير دقيق بعد — عدّل التحديد هنا ثم «معاينة التجميع»');
+      }
+    }
   } catch (err) { toast('تعذّر فتح الصورة: ' + err.message); }
 }
 function resizeDepth(d, w, h, tw, th) {
@@ -1229,7 +1248,7 @@ $('btn-projects').onclick = async () => { await renderProjects(); show('scr-proj
 
 /* ---------- camera / gallery ---------- */
 let camStream = null, extraMode = false;
-$('btn-gallery').onclick = () => { extraMode = false; $('file').click(); };
+$('btn-gallery').onclick = () => { quickMode = false; extraMode = false; $('file').click(); };
 /* ---------- v1.4.0 guided multi-angle ---------- */
 const ANGLES = [
   { key: 'front', deg: 0, label: 'أمام', hint: 'صوّر القطعة من الأمام مباشرة' },
@@ -1462,9 +1481,18 @@ async function startCamera() {
   return false;
 }
 $('btn-camera').onclick = async () => {
-  burstMode = false; renderBurst();
+  quickMode = false; burstMode = false; renderBurst();
   if (await startCamera()) return;
   extraMode = false; $('file-cam').click();
+};
+/* v2.4.0 ⚡ صوّر واطبع: one tap -> camera -> auto segment -> full
+   touch mesh -> yellow Export. Intermediate screens only if the
+   quality gate refuses the mask. */
+if ($('btn-quick')) $('btn-quick').onclick = async () => {
+  quickMode = true; burstMode = false; extraMode = false; renderBurst();
+  toast('⚡ صوّر القطعة من الأعلى — والباقي تلقائي');
+  if (await startCamera()) { $('btn-shoot').textContent = '⚡ التقط — فصل وتجسيم فوري'; return; }
+  $('file-cam').click(); // native camera sheet fallback, still one tap flow
 };
 
 /* ---------- v1.9.0 burst: capture any number of photos ----------
@@ -1538,7 +1566,7 @@ async function addBurstPhoto(blob) {
   if (navigator.vibrate) navigator.vibrate(35);
 }
 $('btn-burst').onclick = async () => {
-  burstMode = true; burstPhotos = []; currentProjectId = null; currentProjectName = '';
+  quickMode = false; burstMode = true; burstPhotos = []; currentProjectId = null; currentProjectName = '';
   renderBurst();
   if (await startCamera()) { renderBurst(); toast('📸 التقط أي عدد من الصور من زوايا مختلفة، ثم «🧩 تجميع الصور لبناء مجسّم»'); return; }
   // no in-app camera (permission/browser): gallery multi-select into the tray
@@ -1996,7 +2024,7 @@ if ($('btn-server-pull')) $('btn-server-pull').onclick = pullServerProjects;
 if ($('btn-server-gen')) $('btn-server-gen').onclick = () => serverGenerate(false);
 if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) el.textContent='وضع الاسترجاع الآمن: لا نماذج ولا خادم — مشاريعك المحفوظة فقط.'; }
 
-/* ---------- v2.3.0: automatic update when a release is published ----------
+/* ---------- v2.4.0: automatic update when a release is published ----------
    Ahmed: «اجعل البرنامج يحدث عند نشر التحديث». The open PWA checks
    version.json (no-store) on open, every 2 minutes, and whenever the
    app returns to the foreground. A newer version reloads the app by
@@ -2005,7 +2033,7 @@ if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) e
    running, or a PC generation job is in flight. The project and the
    current screen are saved first and restored after the reload.
    Android keeps its native silent APK update, so file:// is skipped. */
-const APP_VERSION = '2.3.0';
+const APP_VERSION = '2.4.0';
 let pendingUpdateVersion = '', updateApplying = false;
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
 function isNewerVersion(a, b) {

@@ -681,6 +681,23 @@ function fillHoles(mask, w, h) {
   for (let p = 0; p < w * h; p++) out[p] = mask[p] || !seen[p] ? 1 : 0;
   return out;
 }
+/* v2.4.0: fill only pinholes (<=0.6% of frame / <=2% of piece).
+   A gear's centre bore and clamp voids are REAL holes and stay open
+   through segmentation, smoothing and meshing. */
+function fillSmallHoles(mask, w, h) {
+  const inv = new Uint8Array(w * h);
+  let area = 0;
+  for (let p = 0; p < w * h; p++) { inv[p] = mask[p] ? 0 : 1; if (mask[p]) area++; }
+  const { label, comps } = components(inv, w, h);
+  const limit = Math.min(0.006 * w * h, Math.max(24, 0.02 * Math.max(area, 1)));
+  const out = Uint8Array.from(mask);
+  for (const c of comps) {
+    const border = c.minX === 0 || c.minY === 0 || c.maxX === w - 1 || c.maxY === h - 1;
+    if (!border && c.size <= limit)
+      for (let p = 0; p < w * h; p++) if (label[p] === c.id) out[p] = 1;
+  }
+  return out;
+}
 /* salient: Float32Array/Uint8Array probability 0..1 (or 0..255).
    Returns {points:[{x,y} 0..1], negatives:[...], candidate:Uint8Array, skin} */
 function candidatePoints(rgba, salient, w, h) {
@@ -744,7 +761,7 @@ function postProcess(mask, w, h, seed) {
     for (let p = 0; p < w * h; p++) m[p] = grown[p] && near[p] ? 1 : 0;
   }
   m = morphIter(m, w, h, 'close', Math.max(1, Math.round(Math.min(w, h) / 300)));
-  m = fillHoles(m, w, h);
+  m = fillSmallHoles(m, w, h); // v2.4.0 gear centre hole stays open
   const fin = components(m, w, h);
   if (fin.comps.length > 1) {
     const largest = fin.comps.reduce((a, b) => b.size > a.size ? b : a);
@@ -776,7 +793,7 @@ function chooseMask(masks, scores, rgba, w, h, points) {
 function refineSalient(rgba, salient, w, h) {
   const { candidate, points } = candidatePoints(rgba, salient, w, h);
   let m = morphIter(candidate, w, h, 'close', Math.max(2, Math.round(Math.min(w, h) / 90)));
-  m = fillHoles(m, w, h);
+  m = fillSmallHoles(m, w, h); // v2.4.0 never fill a real centre hole
   return postProcess(m, w, h, points[0]);
 }
 
@@ -2107,7 +2124,7 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);

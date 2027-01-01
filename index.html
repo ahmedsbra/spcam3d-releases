@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>SpCam3d — صورة إلى مجسّم ثلاثي الأبعاد</title>
 <meta name="theme-color" content="#0b5ed7">
-<link rel="manifest" href="manifest.json?v=2.3.0">
+<link rel="manifest" href="manifest.json?v=2.4.0">
 <link rel="icon" href="icon-192.png">
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -55,11 +55,13 @@ video#cam{width:100%;border-radius:14px;background:#000}
 </head>
 <body>
 <div id="upd"></div>
-<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v2.3.0</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
+<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v2.4.0</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
 <main>
 <!-- HOME -->
 <section id="scr-home" class="screen on">
   <div class="card">
+    <button class="btn" id="btn-quick" style="background:#FFD400;color:#3a2e00;font-size:21px;padding:20px;box-shadow:0 5px 0 #b79500,0 10px 22px #0005">⚡ صوّر واطبع — ضغطة واحدة</button>
+    <p class="note" style="text-align:center;margin:2px 0 8px">صورة واحدة ← فصل تلقائي ← مجسّم يدور باللمس ← Export للطباعة، دون خطوات وسيطة</p>
     <button class="btn" id="btn-camera">📷 تصوير مباشر بكاميرا الجوال</button>
     <button class="btn" id="btn-burst" style="background:#7CFC9B;color:#04395e">📸 التقاط مجموعة صور لبناء مجسّم</button>
     <button class="btn alt" id="btn-gallery">🖼️ اختيار صورة من الجوال</button>
@@ -171,6 +173,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
 <section id="scr-view" class="screen">
   <div class="card">
     <canvas id="gl" class="view" height="420"></canvas>
+    <button class="btn" id="btn-export-yellow" data-export="stl" style="background:#FFD400;color:#3a2e00;font-size:20px;padding:18px;box-shadow:0 5px 0 #b79500,0 10px 22px #0005">⬇️ Export — STL للطباعة</button>
     <p class="note">اسحب بإصبع للتدوير والشقلبة، وبإصبعين للتكبير والتحريك. نقرتان لإعادة العرض.</p>
     <div class="row">
       <button class="btn ghost small" id="btn-spin">🔄 تدوير تلقائي</button>
@@ -237,7 +240,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v2.3.0 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
+<footer>SpCam3d v2.4.0 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>
@@ -249,7 +252,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
 <input type="file" id="file-burst-gallery" accept="image/*" multiple hidden>
 <div id="boot-err" style="display:none;background:#7a1020;color:#fff;border-radius:12px;padding:14px;margin:12px;font-size:15px;line-height:1.7"></div>
 <script>window.addEventListener('error',function(e){var d=document.getElementById('boot-err');if(d&&!window.__spcamReady){d.style.display='block';d.textContent='تعذّر بدء البرنامج على هذا المتصفح. أغلق الصفحة وافتح الرابط من جديد، وإن تكرر فامسح بيانات الموقع من إعدادات Safari ثم افتحه.';}});</script>
-<script src="engine.js?v=2.3.0"></script>
-<script src="app.js?v=2.3.0"></script>
+<script src="engine.js?v=2.4.0"></script>
+<script src="app.js?v=2.4.0"></script>
 </body>
 </html>
