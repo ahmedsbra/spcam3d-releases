@@ -254,6 +254,53 @@ function flatThinInfo(rgba,mask,w,h){
   return{flat,score,aspect:pa.aspect,fill,narrow,reflFrac,lowSatFrac,sat,lumStd,bbox:bb,axis:pa};
 }
 function flatDepthCapMM(widthMM){return Math.max(1.4,Math.min(4.5,widthMM*0.045));}
+/* ===== v2.8.0 gear is a flat disc, never a balloon =====
+   Ahmed's gear: teeth and centre bore visible, yet the body inflated
+   like a balloon — a round gear fails the elongated flat-thin test
+   (aspect>=1.9), so the volumetric path forced depth >=40% of width
+   with a domed roll. A gear is understood on its own: roundish bbox,
+   radial tooth periodicity around the centre, centre bore. It keeps
+   a small CONSTANT disc thickness, sharp teeth, open bore. */
+function gearDepthCapMM(widthMM){return Math.max(2.2,Math.min(12,widthMM*0.12));}
+function gearInfo(mask,w,h){
+  const bb=maskBBox(mask,w,h,0);if(!bb)return{gear:false};
+  const bw=bb.w,bh=bb.h,ratio=bw/Math.max(1,bh);
+  if(ratio<0.52||ratio>1.92||Math.min(bw,bh)<24)return{gear:false,ratio};
+  const pa=principalAxis(mask,w,h);if(!pa||pa.aspect>1.98)return{gear:false,ratio,aspect:pa?pa.aspect:0};
+  const cx=bb.x+bw/2,cy=bb.y+bh/2,rx=bw/2,ry=bh/2;
+  // sample in ellipse-normalised space so a tilted gear (perspective
+  // ellipse, as in Ahmed's photo/video) still reads its true teeth
+  const N=720,radii=new Float32Array(N),firsts=[];let hit=0;
+  for(let k=0;k<N;k++){const a=k/N*Math.PI*2,dx=Math.cos(a),dy=Math.sin(a);let last=0,first=-1;
+    for(let t=0.02;t<=1.25;t+=0.004){const x=Math.round(cx+dx*rx*t),y=Math.round(cy+dy*ry*t);
+      if(x<0||y<0||x>=w||y>=h)break;if(mask[y*w+x]){last=t;if(first<0)first=t;}}
+    radii[k]=last;if(last>0.55)hit++;if(first>0.03)firsts.push(first);}
+  if(hit<N*0.82)return{gear:false,ratio,hitFrac:hit/N};
+  const sorted=Array.from(radii).sort((a,b)=>a-b);
+  const mean=radii.reduce((a,b)=>a+b,0)/N;
+  const p05=sorted[Math.floor(N*0.05)],p95=sorted[Math.floor(N*0.95)];
+  const amp=(p95-p05)/Math.max(0.01,mean);
+  const sm=new Float32Array(N);
+  for(let k=0;k<N;k++){let s2=0;for(let d=-4;d<=4;d++)s2+=radii[(k+d+N)%N];sm[k]=s2/9;}
+  let teeth=0;for(let k=0;k<N;k++)if(sm[k]<=mean&&sm[(k+1)%N]>mean)teeth++;
+  firsts.sort((a,b)=>a-b);
+  const boreT=firsts.length> N*0.5?firsts[Math.floor(firsts.length/2)]:0; // normalised bore radius
+  let boreEmpty=0,boreTot=0;const boreR=Math.min(bw,bh)*0.10;
+  for(let y=Math.floor(cy-boreR);y<=cy+boreR;y++)for(let x=Math.floor(cx-boreR);x<=cx+boreR;x++){
+    if(Math.hypot(x-cx,y-cy)<=boreR&&x>=0&&y>=0&&x<w&&y<h){boreTot++;if(!mask[y*w+x])boreEmpty++;}}
+  const boreFrac=boreTot?boreEmpty/boreTot:0;
+  let area=0;for(let q=0;q<w*h;q++)area+=mask[q]?1:0;
+  const fill=area/Math.max(1,Math.PI*rx*ry);
+  const gear=teeth>=6&&teeth<=48&&amp>=0.05&&fill>0.5&&fill<1.12;
+  // raised central hub ring around the bore (Ahmed's reference gear)
+  const hubOuterT=Math.max(0.30,Math.min(0.46,boreT*1.95));
+  return{gear,teeth,amp,boreFrac,boreT,hubOuterT,fill,ratio,aspect:pa.aspect,meanR:mean,cx,cy,rx,ry,bbox:bb};
+}
+function plateCapMM(widthMM,understanding){
+  if(understanding&&understanding.kind==='gear')return gearDepthCapMM(widthMM);
+  return flatDepthCapMM(widthMM);
+}
+function isPlateUnderstanding(u){return !!(u&&((u.flat&&u.flat.flat)||u.kind==='gear'));}
 function targetFocus(mask,w,h){
   const bb=maskBBox(mask,w,h,0.04),pa=principalAxis(mask,w,h);
   if(!bb||!pa)return null;
@@ -320,6 +367,12 @@ function understandObject(rgba,mask,w,h){
     parts:['الأسنان والفراغات بينها','الرقبة','المقبض المزخرف'],
     rules:['سماكة رقيقة حقيقية بلا انتفاخ','الأسنان وفراغاتها محفوظة','المقبض مستقيم','اللمعان لا يرفع قمماً'],
     flat:info,focus,holeFrac};
+  const gi=gearInfo(mask,w,h);
+  if(gi.gear)return{kind:'gear',tines:gi.teeth,teeth:gi.teeth,confidence:0.9,
+    labelAr:'ترس مسطح — '+gi.teeth+' سناً، صرّة مركزية بارزة وثقب مفتوح، قرص بسماكة ثابتة',
+    parts:['الأسنان الحادة','القرص المسطح','الصرّة المركزية البارزة','الثقب المركزي المفتوح'],
+    rules:['قرص مسطح بسماكة ثابتة صغيرة بلا قبة ولا انتفاخ','الصرّة المركزية بارزة حول الثقب','الأسنان حادة محفوظة','الثقب المركزي يبقى مفتوحاً'],
+    flat:Object.assign({},info,{flat:true,gear:true}),gear:gi,focus,holeFrac};
   if(info.flat)return{kind:'flat-utensil',tines,confidence:0.78,
     labelAr:'أداة معدنية مسطحة رقيقة عاكسة',parts:['الرأس','الرقبة','المقبض'],
     rules:['سماكة رقيقة حقيقية بلا انتفاخ','الحواف والفراغات محفوظة','اللمعان لا يرفع قمماً'],
@@ -336,7 +389,12 @@ function understandObject(rgba,mask,w,h){
 }
 function meshQualityGate(stats,understanding){
   const reasons=[];
-  if(understanding&&understanding.flat&&understanding.flat.flat){
+  if(understanding&&understanding.kind==='gear'){
+    const cap=gearDepthCapMM(Math.max(stats.sizeMM[0],stats.sizeMM[1]));
+    if(stats.sizeMM[2]>Math.max(cap*1.45,Math.max(stats.sizeMM[0],stats.sizeMM[1])*0.20))reasons.push('gear-inflated');
+    if(stats.sizeMM[2]/Math.max(1,Math.min(stats.sizeMM[0],stats.sizeMM[1]))>0.24)reasons.push('gear-too-thick');
+  }
+  if(understanding&&understanding.kind!=='gear'&&understanding.flat&&understanding.flat.flat){
     const cap=flatDepthCapMM(Math.max(stats.sizeMM[0],stats.sizeMM[1]));
     if(stats.sizeMM[2]>Math.max(5,cap*1.6))reasons.push('flat-inflated');
     if(stats.sizeMM[2]/Math.max(1,Math.min(stats.sizeMM[0],stats.sizeMM[1]))>0.20)reasons.push('flat-too-thick');
@@ -360,12 +418,18 @@ function estimateDepth(rgba, mask, w, h, detail) {
   const bw=maxX-minX+1,bh=maxY-minY+1,diag=Math.hypot(bw,bh);
   const ref=Math.max(5,diag*0.028); // dist where a part reaches full thickness
   const flatInfo=flatThinInfo(rgba,mask,w,h);
-  const shadeAmp=flatInfo.flat?0.012:0.05+0.10*Math.min(1,Math.max(0,detail||0)); // v2.5.0 reflective flat: shine never sculpts
+  const gi2=gearInfo(mask,w,h);const plate=flatInfo.flat||gi2.gear; // v2.8.0 gear disc + raised hub
+  const shadeAmp=plate?0.012:0.05+0.10*Math.min(1,Math.max(0,detail||0)); // v2.5.0 reflective flat: shine never sculpts
   let depth=new Float32Array(w*h);
   for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!mask[p])continue;
-    const thick=flatInfo.flat?0.90:0.52+0.48*(1-Math.exp(-dist[p]/ref)); // flat plate: near-constant
+    let thick=plate?0.90:0.52+0.48*(1-Math.exp(-dist[p]/ref)); // flat plate: near-constant
+    if(gi2.gear){ // reference gear: flat disc, raised central hub ring, open bore
+      const t=Math.hypot((x-gi2.cx)/gi2.rx,(y-gi2.cy)/gi2.ry);
+      const hub=1-Math.min(1,Math.max(0,(t-gi2.hubOuterT)/0.055));
+      thick=0.74+0.26*(hub*hub*(3-2*hub));
+    }
     const shade=Math.min(1,Math.max(0,(lumB[p]-lo)/(hi-lo)));
-    const roll=flatInfo.flat?0.94+0.06*Math.min(1,dist[p]/2):0.74+0.26*Math.min(1,dist[p]/3);
+    const roll=plate?0.94+0.06*Math.min(1,dist[p]/2):0.74+0.26*Math.min(1,dist[p]/3);
     const d=thick*(1-shadeAmp+2*shadeAmp*shade)*roll;
     depth[p]=Math.min(1,Math.max(0.34,d));
   }
@@ -395,10 +459,10 @@ function buildMesh(mask, depth, w, h, opts) {
   opts = Object.assign({ widthMM: 60, depthMM: 11, baseMM: 2, grid: 150, smooth: 0.35, rgba: null }, opts || {});
   // v1.5.0 anti-melt caps: depth proportional to width, smoothing capped
   const understanding=opts.understanding||(opts.rgba?understandObject(opts.rgba,mask,w,h):null);
-  const isFlat=!!(understanding&&understanding.flat&&understanding.flat.flat);
+  const isFlat=isPlateUnderstanding(understanding); // v2.8.0 fork AND gear disc
   opts.depthMM=Math.min(opts.depthMM,Math.max(3,opts.widthMM*(opts.volumetric?0.55:0.20)));
-  if(isFlat)opts.depthMM=Math.min(opts.depthMM,flatDepthCapMM(opts.widthMM)); // v2.5.0 fork never inflates
-  opts.smooth=Math.min(isFlat?0.18:0.45,Math.max(0,opts.smooth));
+  if(isFlat)opts.depthMM=Math.min(opts.depthMM,plateCapMM(opts.widthMM,understanding)); // fork/gear never inflate
+  opts.smooth=Math.min(understanding&&understanding.kind==='gear'?0.10:(isFlat?0.18:0.45),Math.max(0,opts.smooth)); // gear teeth stay sharp
   let minX=w,minY=h,maxX=-1,maxY=-1;
   for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){
     if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;}
@@ -526,7 +590,7 @@ function buildMesh(mask, depth, w, h, opts) {
   const stats=meshStats(positions,indices);
   let voidCells=0;for(let c=0;c<nx*ny;c++)if(!active[c])voidCells++;
   stats.voidRatio=voidCells/(nx*ny);
-  stats.flatThin=isFlat;stats.understanding=understanding?{kind:understanding.kind,labelAr:understanding.labelAr,parts:understanding.parts,rules:understanding.rules,tines:understanding.tines,confidence:understanding.confidence}:null;
+  stats.flatThin=isFlat;stats.understanding=understanding?{kind:understanding.kind,labelAr:understanding.labelAr,parts:understanding.parts,rules:understanding.rules,tines:understanding.tines,teeth:understanding.teeth||null,confidence:understanding.confidence}:null;
   stats.qualityGate=meshQualityGate(stats,understanding);
   return { positions, indices, colors, stats };
 }
@@ -2285,7 +2349,7 @@ function buildVolumeMesh(viewsIn, opts) {
       if (rgba) rgba = inpaintAddedColors(front.rgba, front.mask, mask, W, H);
     }
   }
-  if(understanding.flat&&understanding.flat.flat)mask=fillSmallHoles(mask,W,H); // reflective neck pinhole, tine gaps are large and stay
+  if(isPlateUnderstanding(understanding))mask=fillSmallHoles(mask,W,H); // reflective neck pinhole, tine gaps / gear bore are large and stay
   let depth = estimateDepth(front.rgba || new Uint8ClampedArray(W * H * 4), mask, W, H, opts.detail);
   if (extras.length) {
     const ex = extras.map(v => ({
@@ -2306,16 +2370,16 @@ function buildVolumeMesh(viewsIn, opts) {
   const dist = distanceTransform(mask, W, H);
   const bb = maskBBox(mask, W, H, 0);
   const diag = bb ? Math.hypot(bb.w, bb.h) : Math.max(W, H);
-  const isFlat=!!(understanding.flat&&understanding.flat.flat);
+  const isFlat=isPlateUnderstanding(understanding); // v2.8.0 gear disc, no dome
   const rollRef = Math.max(4, diag * 0.045);
   for (let p = 0; p < W * H; p++) if (mask[p]) {
-    if(isFlat){depth[p]=0.90;continue;} // flat plate, no dome
+    if(isFlat){if(understanding.kind!=='gear')depth[p]=0.90;continue;} // fork constant; gear keeps disc+hub profile, no dome
     const roll = 0.30 + 0.70 * (1 - Math.exp(-dist[p] / rollRef));
     depth[p] = Math.min(1, Math.max(0.16, depth[p] * roll / 0.85));
   }
   // true thickness per row from side silhouettes (side width = depth)
   const heightMM = bb ? opts.widthMM * bb.h / Math.max(1, bb.w) : opts.widthMM;
-  const baseDepthMM = isFlat?flatDepthCapMM(opts.widthMM):Math.max(opts.depthMM || 16, opts.widthMM * 0.34);
+  const baseDepthMM = isFlat?plateCapMM(opts.widthMM,understanding):Math.max(opts.depthMM || 16, opts.widthMM * 0.34);
   const depthMap = new Float32Array(W * H).fill(baseDepthMM);
   if (sides.length && bb) {
     const rowMM = new Float32Array(H).fill(0), rowN = new Float32Array(H);
@@ -2341,7 +2405,7 @@ function buildVolumeMesh(viewsIn, opts) {
       }
     }
     for (let y = 0; y < H; y++) {
-      const t = isFlat?Math.min(flatDepthCapMM(opts.widthMM)*1.4,smoothRow[y]):Math.max(4, Math.min(opts.widthMM * 0.6, smoothRow[y]));
+      const t = isFlat?Math.min(plateCapMM(opts.widthMM,understanding)*1.25,smoothRow[y]):Math.max(4, Math.min(opts.widthMM * 0.6, smoothRow[y]));
       const blended = baseDepthMM * 0.35 + t * 0.65;
       for (let x = 0; x < W; x++) depthMap[y * W + x] = blended;
     }
@@ -2487,7 +2551,7 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, gearInfo, gearDepthCapMM, plateCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
