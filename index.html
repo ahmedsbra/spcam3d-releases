@@ -24,7 +24,11 @@ main{padding:12px 14px 90px;max-width:640px;margin:auto}
 .row{display:flex;gap:8px}.row .btn{flex:1}
 .screen{display:none}.screen.on{display:block}
 canvas.view{width:100%;border-radius:14px;background:#041e42;touch-action:none;display:block;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
-#piece-canvas{background:repeating-conic-gradient(#dfe9f5 0 25%,#fff 0 50%) 0 0/22px 22px}
+#piece-canvas{background:repeating-conic-gradient(#dfe9f5 0 25%,#fff 0 50%) 0 0/22px 22px;margin:auto;max-width:100%}
+#seg-progress{background:#0004;border-radius:12px;padding:12px;margin:10px 0}
+#seg-bar-wrap{background:#0006;border-radius:8px;height:16px;overflow:hidden;margin:8px 0}
+#seg-bar{background:linear-gradient(90deg,#0dcaf0,#7CFC9B);height:100%;width:0%;transition:width .35s}
+#seg-progress .row{align-items:center}
 #flash-overlay{position:fixed;inset:0;background:#fff;z-index:200;display:none}
 label{font-size:14px;display:flex;justify-content:space-between;margin:12px 2px 4px}
 input[type=range]{width:100%;accent-color:#0dcaf0;height:32px}
@@ -87,6 +91,13 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card">
     <b>فصل القطعة عن اليد والخلفية</b>
     <p class="note" id="seg-status">جارٍ الفصل…</p>
+    <div id="seg-progress" style="display:none">
+      <div class="row"><b id="seg-stage" style="flex:1">جارٍ الفصل…</b><b id="seg-pct">0%</b></div>
+      <div id="seg-bar-wrap"><div id="seg-bar"></div></div>
+      <div class="row"><span class="note" id="seg-elapsed" style="flex:1"></span>
+      <button class="chip" id="btn-seg-cancel">⏹️ إلغاء المعالجة</button></div>
+      <p class="note">مشروعك محفوظ فوراً — الإلغاء أو طول المعالجة لا يضيّع صورتك.</p>
+    </div>
     <canvas id="seg-canvas" class="view"></canvas>
     <p class="note">المس <b>أجزاء القطعة</b> واحداً بعد آخر (الرأس ثم الجسم ثم المقبض) فتُضاف كلها بنقاط مرقمة، ولمس نقطة مختارة يزيلها. اليد تُكشف وتُستبعد تلقائياً.</p>
     <div class="seg-tools">
@@ -185,7 +196,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v1.4.0 — للمبرمج: أحمد صبره 2027</footer>
+<footer>SpCam3d v1.4.1 — للمبرمج: أحمد صبره 2027</footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>

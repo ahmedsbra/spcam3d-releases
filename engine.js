@@ -1307,7 +1307,19 @@ function candidatePointsV2(rgba, salient, w, h, hand) {
   return { points: points.slice(0, 4), negatives: negatives.slice(0, 8), candidate, skin };
 }
 
-const api = { dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+/* v1.4.1: tight piece bounds with padding, for preview/PNG crop so the
+   piece fills the frame instead of sitting small at the photo's bottom */
+function maskBBox(mask, w, h, padFrac) {
+  let minX=w,minY=h,maxX=-1,maxY=-1;
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){
+    if(x<minX)minX=x; if(x>maxX)maxX=x; if(y<minY)minY=y; if(y>maxY)maxY=y;}
+  if(maxX<0)return null;
+  const pad=Math.max(6,Math.round(Math.max(maxX-minX+1,maxY-minY+1)*(padFrac==null?0.05:padFrac)));
+  minX=Math.max(0,minX-pad); minY=Math.max(0,minY-pad);
+  maxX=Math.min(w-1,maxX+pad); maxY=Math.min(h-1,maxY+pad);
+  return {x:minX,y:minY,w:maxX-minX+1,h:maxY-minY+1};
+}
+const api = { maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);

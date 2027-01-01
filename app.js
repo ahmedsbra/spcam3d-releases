@@ -71,7 +71,7 @@ async function saveProjectNow(stage) {
   thumbCv.getContext('2d').drawImage(img.canvas, 0, 0, thumbCv.width, thumbCv.height);
   let pieceBlob = null;
   const pc = $('piece-canvas');
-  if (mask && pc && pc.width === img.w && stage !== 'seg') { try { pieceBlob = await canvasBlob(pc, 'image/png'); } catch (e) {} }
+  if (mask && pc && pc.width > 2 && stage !== 'seg') { try { pieceBlob = await canvasBlob(pc, 'image/png'); } catch (e) {} }
   const rec = {
     id: currentProjectId, name: currentProjectName,
     created: currentProjectId, updated: Date.now(), stage: stage || (mask ? 'seg' : 'photo'),
@@ -106,7 +106,7 @@ async function openProject(p, target) {
   } else {
     show('scr-seg');
     if (mask) drawSeg();
-    else { segStatus('جارٍ فصل القطعة من صورتك المحفوظة…'); mask = await segmentImage(img, null); drawSeg(); }
+    else { segStatus('جارٍ فصل القطعة من صورتك المحفوظة…'); await runSegmentation(); }
   }
   toast('فُتح مشروعك المحفوظ ✅ أكمل من حيث توقفت');
 }
@@ -173,10 +173,9 @@ async function loadImageSource(source) {
 }
 async function onPhoto(file, isExtra) {
   try {
-    toast('جارٍ تحليل الصورة وفصل القطعة…');
     const loaded = await loadImageSource(file);
     if (isExtra && img) {
-      const m = await segmentImage(loaded, null);
+      const m = await runSegmentation(loaded); if (!m) return;
       const d = E.estimateDepth(loaded.rgba, m, loaded.w, loaded.h, settings.detail / 100);
       extraDepths.push({ d: resizeDepth(d, loaded.w, loaded.h, img.w, img.h), angle: currentAngle });
       autosave('seg');
@@ -189,8 +188,7 @@ async function onPhoto(file, isExtra) {
     show('scr-seg');
     segStatus('حُفظت صورتك في مشاريعي فوراً ✅ جارٍ فصل القطعة…');
     await saveProjectNow('photo'); // BEFORE heavy models: crash-safe
-    mask = await segmentImage(img, null);
-    drawSeg();
+    await runSegmentation();
   } catch (err) { toast('تعذّر فتح الصورة: ' + err.message); }
 }
 function resizeDepth(d, w, h, tw, th) {
@@ -210,7 +208,86 @@ const MODEL_BASE = location.protocol.startsWith('http')
   ? 'models/' : 'https://ahmedsbra.github.io/spcam3d-releases/models/';
 let ortPromise = null;
 const ortSessions = {};
-function segStatus(t) { const el = $('seg-status'); if (el) el.textContent = t; }
+function segStatus(t, pct) {
+  const el = $('seg-status'); if (el) el.textContent = t;
+  if (segJob && !segJob.done) segProgress(pct == null ? segJob.pct : pct, t);
+}
+/* v1.4.1: inline progress with stage+percent, cancel and timeout.
+   Replaces the floating toast that covered the piece preview.
+   Project is saved before processing, cancel/timeout keeps the
+   previous mask and never loses the photo. */
+let segJob = null;
+const SEG_TIMEOUT_MS = 120000, SEG_WARN_MS = 45000;
+function segProgress(pct, stage) {
+  if (!segJob) return;
+  segJob.pct = Math.max(segJob.pct, Math.min(100, pct));
+  const box = $('seg-progress'); if (!box) return;
+  box.style.display = 'block';
+  $('seg-bar').style.width = segJob.pct + '%';
+  $('seg-pct').textContent = Math.round(segJob.pct) + '%';
+  if (stage) $('seg-stage').textContent = stage;
+}
+function segJobEnd(msg) {
+  if (!segJob) return;
+  clearInterval(segJob.timer); segJob.done = true;
+  const box = $('seg-progress');
+  if (msg) { segProgress(100, msg); setTimeout(() => { if (box) box.style.display = 'none'; }, 900); }
+  else if (box) box.style.display = 'none';
+  segJob = null;
+}
+function beginSegJob() {
+  if (segJob) { segJob.cancelled = true; clearInterval(segJob.timer); }
+  const job = { id: Date.now() + Math.random(), pct: 2, cancelled: false, done: false,
+    started: performance.now(), timer: null, warned: false };
+  segJob = job;
+  segProgress(2, 'جارٍ فصل القطعة…');
+  job.timer = setInterval(() => {
+    if (job.done || job.cancelled) return;
+    const el = performance.now() - job.started;
+    const e = $('seg-elapsed');
+    if (e) e.textContent = 'الوقت: ' + (el / 1000).toFixed(0) + ' ثانية';
+    // slow creep so the bar never looks frozen during a long model run
+    if (job.pct < 92) segProgress(job.pct + 0.4);
+    if (el > SEG_WARN_MS && !job.warned) {
+      job.warned = true;
+      segProgress(job.pct, 'طالت المعالجة… مشروعك محفوظ، ويمكنك الإلغاء والمتابعة يدوياً باللمس والفرشاة.');
+    }
+    if (el > SEG_TIMEOUT_MS) cancelSegJob('انتهت مهلة المعالجة (دقيقتان) — أُلغيت وبقي مشروعك وصورتك محفوظين. المس أجزاء القطعة أو أعد التحليل.');
+  }, 500);
+  return job;
+}
+function cancelSegJob(msg) {
+  if (!segJob) return;
+  segJob.cancelled = true;
+  const m = msg || 'أُلغيت المعالجة — مشروعك وصورتك محفوظان، وبقي الفصل السابق كما هو.';
+  segJobEnd();
+  segStatus(m);
+  autosave(mask ? 'seg' : 'photo');
+}
+function segCheck(job) {
+  if (job && (job.cancelled || segJob !== job)) { const e = new Error('seg-cancelled'); e.cancelled = true; throw e; }
+}
+async function runSegmentation(image) {
+  const target = image || img;
+  const prevMask = (!image && mask) ? Uint8Array.from(mask) : null;
+  const job = beginSegJob();
+  try {
+    const result = await segmentImage(target, null, job);
+    segCheck(job);
+    segJobEnd('اكتمل الفصل ✅');
+    if (!image) { mask = result; drawSeg(); }
+    return result;
+  } catch (err) {
+    if (err && err.cancelled) {
+      if (!image && prevMask) { mask = prevMask; drawSeg(); }
+      else if (!image && !mask) { mask = new Uint8Array(img.w * img.h); drawSeg(); }
+      return null;
+    }
+    segJobEnd();
+    throw err;
+  }
+}
+const _cancelBtn = $('btn-seg-cancel'); if (_cancelBtn) _cancelBtn.onclick = () => cancelSegJob();
 function loadOrt() {
   if (window.ort) return Promise.resolve(window.ort);
   if (!ortPromise) ortPromise = new Promise((resolve, reject) => {
@@ -253,9 +330,9 @@ function tensorFromCanvas(image, size, pad) {
   return { data: out, nw, nh };
 }
 async function salientWeb(image) {
-  segStatus('جارٍ تحميل نموذج الفصل الذكي مرة واحدة ثم يُحفظ على جهازك…');
+  segStatus('جارٍ تحميل نموذج الفصل الذكي مرة واحدة ثم يُحفظ على جهازك…', 12);
   const sess = await ortSession('u2net', 'u2netp.onnx');
-  segStatus('جارٍ تحليل الصورة وفصل القطعة عن اليد والخلفية…');
+  segStatus('جارٍ تحليل الصورة وفصل القطعة عن اليد والخلفية…', 28);
   const t = tensorFromCanvas(image, 320, false);
   const ort = window.ort;
   const res = await sess.run({ [sess.inputNames[0]]:
@@ -273,7 +350,7 @@ async function salientWeb(image) {
 async function samWeb(image, points, negatives) {
   const ort = await loadOrt();
   if (!image._samEmb) {
-    segStatus('جارٍ تجهيز نموذج تحديد القطعة (SlimSAM)…');
+    segStatus('جارٍ تجهيز نموذج تحديد القطعة (SlimSAM)…', 60);
     const vs = await ortSession('samVision', 'slimsam-vision-quantized.onnx');
     const t = tensorFromCanvas(image, 1024, true);
     const emb = await vs.run({ pixel_values:
@@ -414,14 +491,14 @@ function mergeNegatives(base, extra, points) {
   return out.slice(0, 10);
 }
 let lastSegMs = 0;
-async function segmentImage(image, seed) {
+async function segmentImage(image, seed, job) {
   const _t0 = performance.now(); samPerPoint = false;
   // seed kept for extra-photo depth path: single tap point
   if (seed) { posPoints = [{ x: seed.x / image.w, y: seed.y / image.h }]; }
   const useNativeSam = window.SpCamNative && window.SpCamNative.segmentSAM;
   try {
     if (!image._salient) {
-      segStatus('جارٍ تحليل الصورة: كشف اليد وفصل ما تحمله…');
+      segStatus('جارٍ تحليل الصورة: كشف اليد وفصل ما تحمله…', 8); segCheck(job);
       // v1.1.1 Safari: load models SEQUENTIALLY, never in parallel —
       // U2Net + MediaPipe together blew iPhone Safari memory and the
       // page crashed repeatedly. Nothing heavy loads before a photo.
@@ -432,7 +509,8 @@ async function segmentImage(image, seed) {
       image._salient = salient;
       handLandmarks = hands;
       handMask = hands ? E.handMaskFromLandmarks(hands, image.w, image.h) : null;
-      if (hands) segStatus('تم كشف اليد واستبعادها، جارٍ فصل القطعة التي تحملها…');
+      segCheck(job); segProgress(42, 'تم تحليل الصورة، جارٍ تحديد القطعة…');
+      if (hands) segStatus('تم كشف اليد واستبعادها، جارٍ فصل القطعة التي تحملها…', 45);
     }
     if (!posPoints.length) {
       const cand = E.candidatePointsV2(image.rgba, image._salient, image.w, image.h, handMask);
@@ -442,13 +520,15 @@ async function segmentImage(image, seed) {
       negPoints = cand.negatives.filter(q =>
         posPoints.every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.12));
     }
-    segStatus('جارٍ تحديد القطعة بأجزائها (' + posPoints.length + ' نقطة)…');
+    segCheck(job);
+    segStatus('جارٍ تحديد القطعة بأجزائها (' + posPoints.length + ' نقطة)…', 55);
     let best = pickBestCandidate(
       await samCandidates(image, posPoints, negPoints), image, posPoints);
     if (!best || !best.q.ok || (best.bgNeg && best.bgNeg.length)) {
       // v1.2.1 retry: explicit negatives on ceiling/background blocks,
       // positive points on the piece only, per-point masks for all points
-      samPerPoint = true; segStatus('النتيجة الأولى غير دقيقة، أعيد المحاولة بطريقة أخرى…');
+      segCheck(job);
+      samPerPoint = true; segStatus('النتيجة الأولى غير دقيقة، أعيد المحاولة بطريقة أخرى…', 78);
       negPoints = mergeNegatives(negPoints,
         (best && best.bgNeg) || E.backgroundNegatives(best && best.mask, image.w, image.h, posPoints, image._salient),
         posPoints);
@@ -465,10 +545,13 @@ async function segmentImage(image, seed) {
       const grabQ = E.maskQuality(grabRefined, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
       if (!best || grabQ.score > best.q.score) best = { mask: grabRefined, q: grabQ };
     }
+    segCheck(job); segProgress(96, 'جارٍ تنقية القطعة…');
     segQuality = best.q; lastSegMs = Math.round(performance.now() - _t0);
     return best.mask;
   } catch (err) {
+    if (err && err.cancelled) throw err;
     console.warn('AI segmentation failed, fallback:', err);
+    segStatus('تعذّر النموذج الذكي، أستخدم الفصل الاحتياطي…', 85);
     const pts = posPoints.length ? posPoints : [{ x: 0.5, y: 0.5 }];
     const m = E.mergeMasks(pts.map(pt =>
       E.segment(image.rgba, image.w, image.h, { x: pt.x * image.w, y: pt.y * image.h })), image.w, image.h);
@@ -480,9 +563,7 @@ async function segmentImage(image, seed) {
 }
 async function resegment() {
   if (!img) return;
-  toast('جارٍ فصل القطعة بأجزائها المختارة…');
-  mask = await segmentImage(img, null);
-  drawSeg();
+  await runSegmentation();
 }
 
 /* ---------- segment screen ---------- */
@@ -530,34 +611,45 @@ function drawSeg() {
   drawPiece();
   autosave('seg');
 }
-function drawPiece() {
-  const cv = $('piece-canvas'); if (!cv || !img || !mask) return;
-  cv.width = img.w; cv.height = img.h;
-  const ctx = cv.getContext('2d');
-  ctx.clearRect(0, 0, img.w, img.h);
-  if (pieceWhite) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, img.w, img.h); }
+function pieceCropCanvas() {
+  // v1.4.1: crop tightly to the piece bounds (+padding) so the preview
+  // fills its frame; before, the full photo was drawn and the piece sat
+  // small/cropped at the bottom under a huge empty checkerboard.
+  const box = E.maskBBox(mask, img.w, img.h, 0.05);
+  if (!box) return null;
   const painted = E.inpaintSkin(img.rgba, mask, img.w, img.h); // no finger visible
-  const out = ctx.createImageData(img.w, img.h);
-  for (let p = 0; p < img.w * img.h; p++) {
-    const i = p * 4;
-    if (mask[p]) { out.data[i] = painted[i]; out.data[i + 1] = painted[i + 1]; out.data[i + 2] = painted[i + 2]; out.data[i + 3] = 255; }
-    else if (pieceWhite) { out.data[i] = out.data[i + 1] = out.data[i + 2] = 255; out.data[i + 3] = 255; }
+  const cv = document.createElement('canvas'); cv.width = box.w; cv.height = box.h;
+  const ctx = cv.getContext('2d');
+  if (pieceWhite) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, box.w, box.h); }
+  const out = ctx.createImageData(box.w, box.h);
+  for (let y = 0; y < box.h; y++) for (let x = 0; x < box.w; x++) {
+    const src = ((box.y + y) * img.w + (box.x + x));
+    const i = src * 4, o = (y * box.w + x) * 4;
+    if (mask[src]) { out.data[o] = painted[i]; out.data[o + 1] = painted[i + 1]; out.data[o + 2] = painted[i + 2]; out.data[o + 3] = 255; }
+    else if (pieceWhite) { out.data[o] = out.data[o + 1] = out.data[o + 2] = 255; out.data[o + 3] = 255; }
   }
-  const tmp = document.createElement('canvas'); tmp.width = img.w; tmp.height = img.h;
+  const tmp = document.createElement('canvas'); tmp.width = box.w; tmp.height = box.h;
   tmp.getContext('2d').putImageData(out, 0, 0);
   ctx.drawImage(tmp, 0, 0);
+  return cv;
+}
+function drawPiece() {
+  const cv = $('piece-canvas'); if (!cv || !img || !mask) return;
+  const crop = pieceCropCanvas();
+  if (!crop) { cv.width = 320; cv.height = 180; cv.style.width = '100%'; cv.style.height = 'auto'; return; }
+  cv.width = crop.width; cv.height = crop.height;
+  cv.getContext('2d').drawImage(crop, 0, 0);
+  // fit inside the card preserving aspect, never cropped, height capped
+  const availW = (cv.parentElement ? cv.parentElement.clientWidth - 32 : 560) || 560;
+  const maxH = Math.min(520, Math.round((window.innerHeight || 700) * 0.62));
+  const scale = Math.min(availW / crop.width, maxH / crop.height);
+  cv.style.width = Math.max(120, Math.round(crop.width * scale)) + 'px';
+  cv.style.height = Math.max(80, Math.round(crop.height * scale)) + 'px';
 }
 async function savePiecePng() {
   if (!img || !mask) return toast('افصل القطعة أولاً');
-  const cv = document.createElement('canvas'); cv.width = img.w; cv.height = img.h;
-  const ctx = cv.getContext('2d');
-  const painted = E.inpaintSkin(img.rgba, mask, img.w, img.h);
-  const out = ctx.createImageData(img.w, img.h);
-  for (let p = 0; p < img.w * img.h; p++) {
-    const i = p * 4;
-    if (mask[p]) { out.data[i] = painted[i]; out.data[i + 1] = painted[i + 1]; out.data[i + 2] = painted[i + 2]; out.data[i + 3] = 255; }
-  }
-  ctx.putImageData(out, 0, 0);
+  const cv = pieceCropCanvas(); // cropped to the piece, no empty margins
+  if (!cv) return toast('لا قطعة مفصولة بعد');
   const name = 'SpCam3d-piece-' + new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.png';
   const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
   if (window.SpCamNative && window.SpCamNative.shareFile) {
@@ -585,11 +677,34 @@ $('seg-canvas').addEventListener('pointerdown', async ev => {
   const { x, y } = segPointer(ev);
   if (tool === 'tap') {
     const pt = { x: x / img.w, y: y / img.h };
-    const near = posPoints.findIndex(q => Math.hypot(q.x - pt.x, q.y - pt.y) < 0.045);
+    // v1.4.1: tapping a numbered point again removes it immediately.
+    // Wide finger target (~34 CSS px around the point, nearest wins),
+    // remaining points renumber, state autosaved with the project.
+    const rect = $('seg-canvas').getBoundingClientRect();
+    const radiusPx = 34 * img.w / Math.max(1, rect.width);
+    let near = -1, nearD = 1e18;
+    posPoints.forEach((q, i) => {
+      const d = Math.hypot(q.x * img.w - x, q.y * img.h - y);
+      if (d < nearD) { nearD = d; near = i; }
+    });
+    if (nearD > radiusPx) near = -1;
     pushHistory();
-    if (near >= 0) { posPoints.splice(near, 1); toast('أُزيل الجزء ' + (near + 1)); }
-    else { posPoints.push(pt); toast('أُضيف جزء ' + posPoints.length + ' — جارٍ الفصل…'); }
-    if (posPoints.length) await resegment(); else drawSeg();
+    if (near >= 0) {
+      posPoints.splice(near, 1);
+      segStatus('أُزيلت النقطة ' + (near + 1) + ' — بقي ' + posPoints.length + ' جزء. جارٍ إعادة الفصل بدونها…');
+      drawSeg(); // renumbered points shown at once
+      if (posPoints.length) await resegment();
+      else {
+        mask = new Uint8Array(img.w * img.h); segQuality = null; drawSeg();
+        segStatus('أُزيلت كل النقاط — المس أجزاء القطعة لوضع نقاط جديدة.');
+        autosave('seg');
+      }
+    } else {
+      posPoints.push(pt);
+      segStatus('أُضيف جزء ' + posPoints.length + ' — جارٍ الفصل…');
+      drawSeg();
+      await resegment();
+    }
   } else if (tool === 'remove') {
     pushHistory();
     const pt = { x: x / img.w, y: y / img.h };
