@@ -27,17 +27,149 @@ function pushHistory() {
   if (!mask) return;
   segHistory.push({ mask: Uint8Array.from(mask), pos: posPoints.map(q => ({ ...q })),
     neg: negPoints.map(q => ({ ...q })) });
-  if (segHistory.length > 25) segHistory.shift();
+  if (segHistory.length > (/iPhone|iPad/.test(navigator.userAgent) ? 8 : 25)) segHistory.shift();
+}
+
+
+/* ---------- v1.2.0: instant auto-save projects (IndexedDB) ----------
+   Photo is saved BEFORE any heavy processing, and after every
+   segmentation/brush/settings/mesh change, so a Safari crash or
+   closing the app never loses Ahmed's work. Mesh is rebuilt
+   deterministically from saved mask+settings on reopen (no big
+   mesh arrays stored). Works in PWA and Android WebView. */
+const IS_IOS = /iPhone|iPad/.test(navigator.userAgent);
+let currentProjectId = null, currentProjectName = '', saveTimer = null, saveChain = Promise.resolve();
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('spcam3d', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('projects', { keyPath: 'id' });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbOp(mode, fn) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('projects', mode);
+    const req = fn(tx.objectStore('projects'));
+    tx.oncomplete = () => { db.close(); resolve(req && req.result); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+  });
+}
+const idbPut = rec => idbOp('readwrite', st => st.put(rec));
+const idbAll = () => idbOp('readonly', st => st.getAll());
+const idbDel = id => idbOp('readwrite', st => st.delete(id));
+function canvasBlob(cv, type, q) { return new Promise(r => cv.toBlob(r, type, q)); }
+async function saveProjectNow(stage) {
+  if (!img) return;
+  if (!currentProjectId) {
+    currentProjectId = 'p' + Date.now();
+    currentProjectName = 'قطعة ' + new Date().toLocaleString('ar');
+  }
+  const thumbCv = document.createElement('canvas');
+  thumbCv.width = 120; thumbCv.height = Math.max(1, Math.round(120 * img.h / img.w));
+  thumbCv.getContext('2d').drawImage(img.canvas, 0, 0, thumbCv.width, thumbCv.height);
+  let pieceBlob = null;
+  const pc = $('piece-canvas');
+  if (mask && pc && pc.width === img.w && stage !== 'seg') { try { pieceBlob = await canvasBlob(pc, 'image/png'); } catch (e) {} }
+  const rec = {
+    id: currentProjectId, name: currentProjectName,
+    created: currentProjectId, updated: Date.now(), stage: stage || (mask ? 'seg' : 'photo'),
+    w: img.w, h: img.h,
+    photoBlob: await canvasBlob(img.canvas, 'image/jpeg', 0.9),
+    pieceBlob, thumb: thumbCv.toDataURL('image/jpeg', 0.7),
+    mask: mask ? Uint8Array.from(mask) : null,
+    posPoints: posPoints.map(q => ({ ...q })), negPoints: negPoints.map(q => ({ ...q })),
+    settings: { ...settings },
+    meshStats: mesh ? mesh.stats : null
+  };
+  await idbPut(rec);
+  try { localStorage.setItem('spcam3d-last-project', currentProjectId); } catch (e) {}
+}
+function autosave(stage) {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    saveChain = saveChain.then(() => saveProjectNow(stage)).catch(e => console.warn('autosave', e));
+  }, 350);
+}
+async function openProject(p, target) {
+  const loaded = await loadImageSource(p.photoBlob);
+  img = loaded; extraDepths = []; segHistory = []; handMask = null; handLandmarks = null;
+  mask = p.mask ? Uint8Array.from(p.mask) : null;
+  if (mask && mask.length !== img.w * img.h) mask = null;
+  posPoints = p.posPoints || []; negPoints = p.negPoints || [];
+  if (p.settings) { Object.assign(settings, p.settings); saveSettings(); bindSettings(); }
+  currentProjectId = p.id; currentProjectName = p.name;
+  segQuality = mask ? E.maskQuality(mask, img.rgba, img.w, img.h, { points: posPoints }) : null;
+  if (target === 'view' && mask) {
+    await freeHeavyModels(); show('scr-view'); requestAnimationFrame(rebuild);
+  } else {
+    show('scr-seg');
+    if (mask) drawSeg();
+    else { segStatus('جارٍ فصل القطعة من صورتك المحفوظة…'); mask = await segmentImage(img, null); drawSeg(); }
+  }
+  toast('فُتح مشروعك المحفوظ ✅ أكمل من حيث توقفت');
+}
+async function renderProjects() {
+  let list = [];
+  try { list = (await idbAll() || []).sort((a, b) => b.updated - a.updated); } catch (e) {}
+  $('proj-list').innerHTML = list.length ? list.map(p =>
+    `<div class="proj"><img src="${p.thumb}"><div style="flex:1"><b>${p.name}</b><br><small>${new Date(p.updated).toLocaleString('ar')} — ${p.stage === 'mesh' ? 'مجسّم جاهز' : p.mask ? 'مفصولة' : 'صورة محفوظة'}${p.meshStats ? ' — ' + p.meshStats.sizeMM.map(v => v.toFixed(0)).join('×') + ' مم' : ''}</small>
+     <div class="seg-tools" style="margin-top:6px">
+      <button class="chip" data-act="open" data-id="${p.id}">📂 فتح وتعديل</button>
+      <button class="chip" data-act="hi" data-id="${p.id}">🔍 إعادة تحليل أدق</button>
+      <button class="chip" data-act="stl" data-id="${p.id}">🧊 تصدير STL</button>
+      <button class="chip" data-act="png" data-id="${p.id}">🖼️ صورة القطعة</button>
+      <button class="chip" data-act="del" data-id="${p.id}">🗑️ حذف</button>
+     </div></div></div>`).join('')
+    : '<p class="note">لا مشاريع بعد — صوّر أول قطعة وستُحفظ هنا فوراً تلقائياً.</p>';
+  $('proj-list').querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
+    const p = list.find(q => q.id === b.dataset.id); if (!p) return;
+    if (b.dataset.act === 'del') {
+      if (!confirm('حذف هذا المشروع نهائياً؟')) return;
+      await idbDel(p.id); if (currentProjectId === p.id) currentProjectId = null;
+      renderProjects(); toast('حُذف المشروع'); return;
+    }
+    if (b.dataset.act === 'hi') { await openProject(p, 'seg'); $('btn-reanalyze').click(); return; }
+    if (b.dataset.act === 'stl') {
+      if (!p.mask) return toast('افصل القطعة أولاً ثم صدّر');
+      await openProject(p, 'view'); setTimeout(() => exportMesh('stl'), 600); return;
+    }
+    if (b.dataset.act === 'png') { await openProject(p, 'seg'); if (mask) savePiecePng(); return; }
+    await openProject(p, p.stage === 'mesh' ? 'view' : 'seg');
+  });
+}
+async function checkResume() {
+  try {
+    const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
+    if (!list.length) return;
+    const p = list[0], card = $('resume-card');
+    if (!card) return;
+    card.style.display = 'block';
+    $('resume-text').textContent = p.name + ' — آخر حفظ ' + new Date(p.updated).toLocaleString('ar');
+    $('btn-resume').onclick = () => openProject(p, p.stage === 'mesh' ? 'view' : 'seg');
+  } catch (e) { console.warn('resume check', e); }
+}
+async function freeHeavyModels() {
+  // v1.2.0 Safari: release AI sessions + SAM embedding + salient map
+  // before the 3D viewer so viewing never runs beside ~50MB of models.
+  if (img) { img._samEmb = null; img._salient = null; }
+  for (const k of Object.keys(ortSessions)) {
+    try { if (ortSessions[k].release) await ortSessions[k].release(); } catch (e) {}
+    delete ortSessions[k];
+  }
+  segHistory = segHistory.slice(-2);
 }
 
 async function loadImageSource(source) {
   const bmp = await createImageBitmap(source);
-  const maxDim = /iPhone|iPad/.test(navigator.userAgent) ? 512 : 640; // Safari memory
+  const maxDim = IS_IOS ? 384 : 640; // v1.2.0 Safari memory: smaller working image
   const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
   const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
   const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
   const ctx = cv.getContext('2d'); ctx.drawImage(bmp, 0, 0, w, h);
-  return { rgba: ctx.getImageData(0, 0, w, h).data, w, h, canvas: cv };
+  const rgba = ctx.getImageData(0, 0, w, h).data; if (bmp.close) bmp.close();
+  return { rgba, w, h, canvas: cv };
 }
 async function onPhoto(file, isExtra) {
   try {
@@ -47,11 +179,14 @@ async function onPhoto(file, isExtra) {
       const m = await segmentImage(loaded, null);
       const d = E.estimateDepth(loaded.rgba, m, loaded.w, loaded.h, settings.detail / 100);
       extraDepths.push(resizeDepth(d, loaded.w, loaded.h, img.w, img.h));
-      toast('أُضيفت الصورة الإضافية لتحسين العمق (' + extraDepths.length + ')');
+      autosave('seg'); toast('أُضيفت الصورة الإضافية لتحسين العمق (' + extraDepths.length + ')');
       return;
     }
     img = loaded; extraDepths = []; posPoints = []; negPoints = []; segHistory = []; handMask = null; handLandmarks = null; segQuality = null;
+    mask = null; mesh = null; currentProjectId = null; currentProjectName = '';
     show('scr-seg');
+    segStatus('حُفظت صورتك في مشاريعي فوراً ✅ جارٍ فصل القطعة…');
+    await saveProjectNow('photo'); // BEFORE heavy models: crash-safe
     mask = await segmentImage(img, null);
     drawSeg();
   } catch (err) { toast('تعذّر فتح الصورة: ' + err.message); }
@@ -234,15 +369,16 @@ async function detectHand(image) {
     return hands.length ? hands : null;
   } catch (e) { console.warn('hand detection unavailable:', e); return null; }
 }
+let samPerPoint = false;
 async function samCandidates(image, points, negatives) {
   const useNativeSam = window.SpCamNative && window.SpCamNative.segmentSAM;
   const run = (pts, neg) => useNativeSam ? samNative(image, pts, neg) : samWeb(image, pts, neg);
   const out = [];
   const all = await run(points, negatives);
   all.masks.forEach((m, k) => out.push({ mask: m, iou: all.scores[k] }));
-  if (points.length > 1) {
+  if (points.length > 1 && (!IS_IOS || samPerPoint)) {
     const perPoint = [];
-    for (const pt of points.slice(0, 6)) {
+    for (const pt of points.slice(0, IS_IOS ? 3 : 6)) {
       try {
         const r = await run([pt], negatives);
         let bk = 0; r.scores.forEach((v, k) => { if (v > r.scores[bk]) bk = k; });
@@ -265,7 +401,9 @@ function pickBestCandidate(cands, image, points) {
   }
   return best;
 }
+let lastSegMs = 0;
 async function segmentImage(image, seed) {
+  const _t0 = performance.now(); samPerPoint = false;
   // seed kept for extra-photo depth path: single tap point
   if (seed) { posPoints = [{ x: seed.x / image.w, y: seed.y / image.h }]; }
   const useNativeSam = window.SpCamNative && window.SpCamNative.segmentSAM;
@@ -297,7 +435,7 @@ async function segmentImage(image, seed) {
       await samCandidates(image, posPoints, negPoints), image, posPoints);
     if (!best || !best.q.ok) {
       // retry: salient-minus-skin/hand candidate + GrabCut per point, merged
-      segStatus('النتيجة الأولى غير دقيقة، أعيد المحاولة بطريقة أخرى…');
+      samPerPoint = true; segStatus('النتيجة الأولى غير دقيقة، أعيد المحاولة بطريقة أخرى…');
       const cand = E.candidatePointsV2(image.rgba, image._salient, image.w, image.h, handMask);
       const retryPts = [...posPoints];
       for (const q of cand.points)
@@ -311,7 +449,7 @@ async function segmentImage(image, seed) {
       const grabQ = E.maskQuality(grabRefined, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
       if (!best || grabQ.score > best.q.score) best = { mask: grabRefined, q: grabQ };
     }
-    segQuality = best.q;
+    segQuality = best.q; lastSegMs = Math.round(performance.now() - _t0);
     return best.mask;
   } catch (err) {
     console.warn('AI segmentation failed, fallback:', err);
@@ -320,6 +458,7 @@ async function segmentImage(image, seed) {
       E.segment(image.rgba, image.w, image.h, { x: pt.x * image.w, y: pt.y * image.h })), image.w, image.h);
     const refined = E.refineMask(m, image.rgba, image.w, image.h, { hand: handMask });
     segQuality = E.maskQuality(refined, image.rgba, image.w, image.h, { hand: handMask, points: pts });
+    lastSegMs = Math.round(performance.now() - _t0);
     return refined;
   }
 }
@@ -370,9 +509,10 @@ function drawSeg() {
   $('seg-status').textContent = count <= 200
     ? 'لم أجد قطعة واضحة — المس أجزاء القطعة المقصودة في الصورة.'
     : q && q.ok
-      ? 'تم فصل القطعة عن اليد والخلفية ✅ (' + posPoints.length + ' جزء) المس جزءاً آخر لإضافته، أو نقطة مرقمة لإزالتها.'
-      : '⚠️ الفصل غير دقيق بعد — المس أجزاء القطعة الناقصة (الرأس/الجسم/المقبض) لإضافتها، أو احذف جزءاً زائداً.';
+      ? 'تم فصل القطعة عن اليد والخلفية ✅ (' + posPoints.length + ' جزء، ' + (lastSegMs / 1000).toFixed(1) + ' ث) المس جزءاً آخر لإضافته، أو نقطة مرقمة لإزالتها.'
+      : '⚠️ الفصل غير دقيق بعد' + (q && q.reasons.includes('huge') ? ' (القناع ابتلع اليد/الخلفية)' : '') + ' — المس القطعة نفسها فقط، أو احذف جزءاً زائداً. (' + (lastSegMs / 1000).toFixed(1) + ' ث)';
   drawPiece();
+  autosave('seg');
 }
 function drawPiece() {
   const cv = $('piece-canvas'); if (!cv || !img || !mask) return;
@@ -446,8 +586,9 @@ $('seg-canvas').addEventListener('pointerdown', async ev => {
     if (posPoints.length) await resegment();
   } else { pushHistory(); brushing = true; brushAt(x, y); }
 });
-$('seg-canvas').addEventListener('pointermove', ev => { if (brushing) { const { x, y } = segPointer(ev); brushAt(x, y); } });
-addEventListener('pointerup', () => brushing = false);
+let brushRaf = false;
+$('seg-canvas').addEventListener('pointermove', ev => { if (!brushing || brushRaf) return; brushRaf = true; const { x, y } = segPointer(ev); requestAnimationFrame(() => { brushRaf = false; brushAt(x, y); }); });
+addEventListener('pointerup', () => { if (brushing) autosave('seg'); brushing = false; });
 function brushAt(x, y) {
   const r = +$('brush').value * img.w / 640, v = tool === 'add' ? 1 : 0;
   for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
@@ -495,7 +636,7 @@ function rebuild() {
   mesh = E.buildMesh(mask, depth, img.w, img.h, {
     widthMM: settings.width, depthMM: settings.depth,
     baseMM: settings.baseOn ? settings.base : 0.4,
-    grid: settings.grid, smooth: settings.smooth / 100
+    grid: IS_IOS ? Math.min(settings.grid, 150) : settings.grid, smooth: settings.smooth / 100
   });
   const s = mesh.stats;
   $('stats').innerHTML =
@@ -504,8 +645,14 @@ function rebuild() {
     `<div>المثلثات<br><b>${s.triangles.toLocaleString('ar')}</b></div>` +
     `<div>صلاحية الطباعة<br><b>${s.watertight ? '✅ مغلق تماماً' : '⚠️ حواف مفتوحة ' + s.openEdges}</b></div>`;
   viewer.setMesh(mesh);
+  autosave('mesh');
 }
-$('btn-build').onclick = () => { show('scr-view'); requestAnimationFrame(rebuild); };
+$('btn-build').onclick = async () => {
+  segStatus('حُفظ الفصل في مشاريعي ✅ جارٍ بناء المجسّم…');
+  await saveProjectNow('seg').catch(() => {});
+  await freeHeavyModels(); // Safari: models out before viewer
+  show('scr-view'); requestAnimationFrame(rebuild);
+};
 $('btn-back-seg').onclick = () => show('scr-seg');
 
 /* ---------- settings bindings ---------- */
@@ -531,7 +678,7 @@ function settingsChanged() {
   settings.baseOn = $('opt-base-on').checked;
   settings.base = +$('opt-base').value;
   settings.grid = +$('opt-grid').value;
-  saveSettings(); bindSettings();
+  saveSettings(); bindSettings(); autosave(mesh ? 'mesh' : 'seg');
   clearTimeout(rebuildTimer); rebuildTimer = setTimeout(rebuild, 180);
 }
 for (const id of ['opt-width', 'opt-depth', 'opt-smooth', 'opt-detail', 'opt-base-on', 'opt-base', 'opt-grid'])
@@ -569,26 +716,13 @@ async function exportMesh(ext) {
 document.querySelectorAll('[data-export]').forEach(b => b.onclick = () => exportMesh(b.dataset.export));
 $('btn-print').onclick = () => exportMesh('stl');
 
-/* ---------- projects ---------- */
-function projects() { return JSON.parse(localStorage.getItem('spcam3d-projects') || '[]'); }
-$('btn-save-proj').onclick = () => {
-  if (!img || !mesh) return;
-  const thumb = document.createElement('canvas');
-  thumb.width = 120; thumb.height = Math.round(120 * img.h / img.w);
-  thumb.getContext('2d').drawImage(img.canvas, 0, 0, thumb.width, thumb.height);
-  const list = projects();
-  list.unshift({ date: new Date().toLocaleString('ar'), thumb: thumb.toDataURL('image/jpeg', 0.7),
-    size: mesh.stats.sizeMM.map(v => +v.toFixed(1)), settings: { ...settings } });
-  localStorage.setItem('spcam3d-projects', JSON.stringify(list.slice(0, 30)));
+/* ---------- projects (v1.2.0 auto-saved in IndexedDB) ---------- */
+$('btn-save-proj').onclick = async () => {
+  if (!img) return;
+  await saveProjectNow(mesh ? 'mesh' : 'seg');
   toast('حُفظ في مشاريعي ✅');
 };
-$('btn-projects').onclick = () => {
-  const list = projects();
-  $('proj-list').innerHTML = list.length ? list.map((p, i) =>
-    `<div class="proj"><img src="${p.thumb}"><div><b>مجسّم ${p.size[0]}×${p.size[1]}×${p.size[2]} مم</b><br><small>${p.date}</small></div></div>`).join('')
-    : '<p class="note">لا مشاريع بعد — صوّر أول قطعة.</p>';
-  show('scr-projects');
-};
+$('btn-projects').onclick = async () => { await renderProjects(); show('scr-projects'); };
 
 /* ---------- camera / gallery ---------- */
 let camStream = null, extraMode = false;
@@ -743,8 +877,8 @@ const viewer = (() => {
     return M;
   }
   function draw() {
-    const dpr = Math.min(devicePixelRatio || 1, 2);
-    const wpx = cv.clientWidth * dpr, hpx = 420 * dpr;
+    const dpr = Math.min(devicePixelRatio || 1, IS_IOS ? 1.5 : 2);
+    const wpx = cv.clientWidth * dpr, hpx = (IS_IOS ? 380 : 420) * dpr;
     if (cv.width !== wpx || cv.height !== hpx) { cv.width = wpx; cv.height = hpx; }
     gl.viewport(0, 0, cv.width, cv.height);
     gl.clearColor(0.02, 0.10, 0.26, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -803,6 +937,8 @@ const viewer = (() => {
 $('btn-reset-view').onclick = () => viewer.reset();
 $('btn-spin').onclick = () => viewer.toggleSpin();
 
+checkResume();
+addEventListener('unhandledrejection', e => { try { toast('تعذّرت خطوة — عملك محفوظ في مشاريعي، أعد المحاولة.'); } catch (_) {} });
 addEventListener('error', e => { try { toast('حدث خطأ بسيط — الصفحة ما زالت تعمل، تابع أو أعد تحميلها.'); } catch (_) {} });
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   addEventListener('load', () => setTimeout(() =>

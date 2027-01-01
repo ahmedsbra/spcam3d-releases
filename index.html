@@ -57,6 +57,12 @@ video#cam{width:100%;border-radius:14px;background:#000}
     <button class="btn ghost" id="btn-projects">🗂️ مشاريعي</button>
     <p class="note">ضع القطعة (ترس، مفتاح، أي قطعة) في يدك أو على سطح، وصوّرها من الأعلى بإضاءة جيدة. سيفصل البرنامج القطعة عن اليد والخلفية تلقائياً، ثم يحوّلها إلى مجسّم ناعم قابل للتدوير باللمس والتصدير للطابعة. كل المعالجة على جهازك، ولا تُرفع صورك لأي مكان.</p>
   </div>
+  <div class="card" id="resume-card" style="display:none">
+    <b>↩️ استكمل مشروعك</b>
+    <p class="note" id="resume-text"></p>
+    <button class="btn alt" id="btn-resume">استكمل مشروعك من حيث توقفت</button>
+    <p class="note">صورك ومشاريعك تُحفظ فوراً تلقائياً على جهازك، حتى لو أُغلق البرنامج فجأة.</p>
+  </div>
   <div class="card note">💡 <b>للأبعاد الحقيقية:</b> صورة واحدة لا تعرف المقاس وحدها. ضع بطاقة بنكية (85.6 مم) أو مسطرة بجانب القطعة، أو أدخل عرض القطعة الحقيقي بالمليمتر في شاشة المجسّم فيُضبط المقاس عليه بدقة.</div>
 </section>
 
@@ -156,7 +162,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v1.1.1 — للمبرمج: أحمد صبره 2027</footer>
+<footer>SpCam3d v1.2.0 — للمبرمج: أحمد صبره 2027</footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>

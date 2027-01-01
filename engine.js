@@ -754,16 +754,17 @@ function maskQuality(mask, rgba, w, h, opts) {
     s + (maskDil[Math.min(h - 1, Math.floor(pt.y * h)) * w + Math.min(w - 1, Math.floor(pt.x * w))] ? 1 : 0), 0) / pts.length : 1;
   const reasons = [];
   if (st.cov < 0.02) reasons.push('tiny');
-  if (st.cov > 0.65) reasons.push('huge');
-  if (handFrac > 0.18) reasons.push('hand');
-  if (skinFrac > 0.30) reasons.push('skin');
+  if (st.cov > 0.38) reasons.push('huge'); // v1.2.0: mask swallowing hand+bg (Ahmed) is never OK
+  if (handFrac > 0.12) reasons.push('hand');
+  if (skinFrac > 0.22) reasons.push('skin');
   if (st.largestFrac < 0.55 && pts.length < 2) reasons.push('fragmented');
   if (contains < 0.6) reasons.push('misses-points');
-  if (st.solidity < 0.12) reasons.push('distorted');
+  if (st.solidity < 0.20) reasons.push('distorted');
+  if (st.borderFrac > 0.35 && st.cov > 0.20) reasons.push('border-swallow');
   let score = 1 - Math.abs(Math.log(Math.max(st.cov, 1e-4) / 0.16)) * 0.35
     - 2.2 * handFrac - 1.1 * skinFrac + 0.35 * contains
     + 0.25 * st.largestFrac + 0.2 * Math.min(st.solidity * 2, 1)
-    - 0.4 * st.borderFrac;
+    - 0.4 * st.borderFrac - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
   if (opts.iou != null) score += 0.5 * opts.iou;
   return { ok: reasons.length === 0, reasons, score, cov: st.cov, skinFrac,
     handFrac, contains, solidity: st.solidity, comps: st.comps,
@@ -790,9 +791,10 @@ function strictSkinMask(rgba, w, h) {
     // not skin: skin is comparatively desaturated with R>G>B in a narrow band
     const saturatedPiece = sat > 0.52 && r > 110 && r - b > 70;
     if (saturatedPiece) { out[p] = 0; continue; }
+    const warmDark = r >= 18 && r < 110 && r > g + 4 && g >= b - 4 && r - b > 12; // hand in shadow (Ahmed dark photo)
     const skinTone = r > 80 && g > 35 && b > 18 && r > g && g >= b - 12 &&
       r - b > 18 && r - b < 130 && sat > 0.07 && sat < 0.55;
-    out[p] = (base[p] && sat < 0.55) || skinTone ? 1 : 0;
+    out[p] = (base[p] && sat < 0.55) || skinTone || warmDark ? 1 : 0;
   }
   return out;
 }
@@ -1055,8 +1057,14 @@ function candidatePointsV2(rgba, salient, w, h, hand) {
   const skin = strictSkinMask(rgba, w, h);
   const scale = salient instanceof Uint8Array ? 1 / 255 : 1;
   let cand = new Uint8Array(w * h);
-  for (let p = 0; p < w * h; p++)
-    cand[p] = salient[p] * scale > 0.45 && !skin[p] && !(hand && hand[p]) ? 1 : 0;
+  for (const thr of [0.45, 0.65, 0.8]) {
+    let n = 0;
+    for (let p = 0; p < w * h; p++) {
+      cand[p] = salient[p] * scale > thr && !skin[p] && !(hand && hand[p]) ? 1 : 0;
+      n += cand[p];
+    }
+    if (n / (w * h) <= 0.40) break; // salient swallowing hand/shadow: tighten
+  }
   cand = morphIter(cand, w, h, 'open', Math.max(1, Math.round(Math.min(w, h) / 260)));
   const { label, comps } = components(cand, w, h);
   const usable = comps.filter(c => c.size > 0.0015 * w * h &&
@@ -1073,7 +1081,7 @@ function candidatePointsV2(rgba, salient, w, h, hand) {
     pixels.sort((a, b) => b[0] - a[0]);
     for (const [d, x, y] of pixels) {
       if (peaks.length >= 2) break;
-      if (peaks.every(q => Math.hypot(x / w - q.x, y / h - q.y) > 0.14))
+      if (y / h < 0.86 && !skin[y * w + x] && peaks.every(q => Math.hypot(x / w - q.x, y / h - q.y) > 0.14))
         peaks.push({ x: x / w, y: y / h });
     }
     points.push(...peaks);
@@ -1104,7 +1112,7 @@ function candidatePointsV2(rgba, salient, w, h, hand) {
     if (points.every(pt => Math.hypot(c.x - pt.x, c.y - pt.y) > 0.2) &&
         salient[Math.floor(c.y * h) * w + Math.floor(c.x * w)] * scale < 0.4)
       negatives.push(c);
-  return { points: points.slice(0, 6), negatives: negatives.slice(0, 6), candidate, skin };
+  return { points: points.slice(0, 4), negatives: negatives.slice(0, 6), candidate, skin };
 }
 
 const api = { strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
