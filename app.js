@@ -178,8 +178,10 @@ async function onPhoto(file, isExtra) {
     if (isExtra && img) {
       const m = await segmentImage(loaded, null);
       const d = E.estimateDepth(loaded.rgba, m, loaded.w, loaded.h, settings.detail / 100);
-      extraDepths.push(resizeDepth(d, loaded.w, loaded.h, img.w, img.h));
-      autosave('seg'); toast('أُضيفت الصورة الإضافية لتحسين العمق (' + extraDepths.length + ')');
+      extraDepths.push({ d: resizeDepth(d, loaded.w, loaded.h, img.w, img.h), angle: currentAngle });
+      autosave('seg');
+      toast('أُضيفت زاوية «' + angleLabel(currentAngle) + '» لتحسين العمق (' + extraDepths.length + ')');
+      advanceAngle();
       return;
     }
     img = loaded; extraDepths = []; posPoints = []; negPoints = []; segHistory = []; handMask = null; handLandmarks = null; segQuality = null;
@@ -643,14 +645,20 @@ function rebuild() {
   if (!img || !mask) return;
   let depth = E.estimateDepth(img.rgba, mask, img.w, img.h, settings.detail / 100);
   if (extraDepths.length) {
-    const acc = Float32Array.from(depth);
-    for (const d of extraDepths) for (let p = 0; p < acc.length; p++) acc[p] += d[p] * (mask[p] ? 1 : 0);
-    for (let p = 0; p < acc.length; p++) depth[p] = mask[p] ? Math.min(1, acc[p] / (1 + extraDepths.length)) : 0;
+    // v1.4.0 multi-angle fusion: side/top views raise thickness where the
+    // front view flattens; max-blend inside the mask only, voids stay void
+    const mx = new Float32Array(depth.length);
+    for (const e of extraDepths) {
+      const d = e.d || e, scale = (e.angle === 'right' || e.angle === 'left') ? 1.18 : e.angle === 'top' ? 1.08 : 1;
+      for (let p = 0; p < mx.length; p++) if (mask[p]) mx[p] = Math.max(mx[p], Math.min(1, d[p] * scale));
+    }
+    for (let p = 0; p < depth.length; p++)
+      depth[p] = mask[p] ? Math.min(1, Math.max(depth[p], 0.45 * depth[p] + 0.65 * mx[p])) : 0;
   }
   mesh = E.buildMesh(mask, depth, img.w, img.h, {
     widthMM: settings.width, depthMM: settings.depth,
     baseMM: settings.baseOn ? settings.base : 0.4,
-    grid: IS_IOS ? Math.min(settings.grid, 150) : settings.grid, smooth: settings.smooth / 100
+    grid: IS_IOS ? Math.min(settings.grid, 150) : settings.grid, smooth: settings.smooth / 100, rgba: img.rgba
   });
   const s = mesh.stats;
   $('stats').innerHTML =
@@ -741,7 +749,41 @@ $('btn-projects').onclick = async () => { await renderProjects(); show('scr-proj
 /* ---------- camera / gallery ---------- */
 let camStream = null, extraMode = false;
 $('btn-gallery').onclick = () => { extraMode = false; $('file').click(); };
-$('btn-multi').onclick = () => { extraMode = true; $('file').click(); };
+/* ---------- v1.4.0 guided multi-angle ---------- */
+const ANGLES = [
+  { key: 'front', label: 'من الأمام', hint: 'صوّر القطعة من الأمام مباشرة' },
+  { key: 'right', label: 'من اليمين', hint: 'حرّك الجوال لليمين نحو 45° وصوّر' },
+  { key: 'left', label: 'من اليسار', hint: 'حرّك الجوال لليسار نحو 45° وصوّر' },
+  { key: 'top', label: 'من الأعلى', hint: 'ارفع الجوال فوق القطعة وصوّر من الأعلى' },
+];
+let angleIdx = 0, currentAngle = 'front';
+const angleLabel = k => (ANGLES.find(a => a.key === k) || {}).label || k;
+function renderAngleGuide() {
+  const g = $('angle-guide'); if (!g) return;
+  const done = new Set(extraDepths.map(e => e.angle));
+  $('angle-chips').innerHTML = ANGLES.map((a, i) =>
+    `<span class="chip${i === angleIdx ? ' on' : ''}">${done.has(a.key) ? '✅' : (i + 1)} ${a.label}</span>`).join('');
+  const a = ANGLES[Math.min(angleIdx, ANGLES.length - 1)];
+  $('angle-text').textContent = angleIdx >= ANGLES.length
+    ? 'اكتملت الزوايا ✅ حوّل إلى مجسّم وسيُدمج عمقها كلها.'
+    : 'الزاوية ' + (angleIdx + 1) + ' من ' + ANGLES.length + ': ' + a.hint + '.';
+}
+function advanceAngle() {
+  angleIdx++; currentAngle = ANGLES[Math.min(angleIdx, ANGLES.length - 1)].key;
+  renderAngleGuide();
+  if (angleIdx >= ANGLES.length) toast('اكتملت الزوايا المتعددة ✅ حوّل إلى مجسّم الآن');
+  else show('scr-seg');
+}
+$('btn-multi').onclick = () => {
+  if (!img) return toast('صوّر القطعة أولاً ثم أضف الزوايا');
+  angleIdx = 0; currentAngle = ANGLES[0].key;
+  $('angle-guide').style.display = 'block'; renderAngleGuide();
+  $('angle-guide').scrollIntoView({ behavior: 'smooth' });
+};
+$('btn-angle-gallery').onclick = () => { extraMode = true; $('file').click(); };
+$('btn-angle-cam').onclick = async () => { extraMode = true; await $('btn-camera').onclick(); };
+$('btn-angle-skip').onclick = () => advanceAngle();
+$('btn-angle-done').onclick = () => { $('angle-guide').style.display = 'none'; toast('حُفظت الزوايا (' + extraDepths.length + ') — حوّل إلى مجسّم'); };
 $('file').onchange = e => { if (e.target.files[0]) onPhoto(e.target.files[0], extraMode); e.target.value = ''; };
 $('btn-camera').onclick = async () => {
   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
@@ -752,7 +794,7 @@ $('btn-camera').onclick = async () => {
   }
   extraMode = false; $('file-cam').click();
 };
-$('file-cam').onchange = e => { if (e.target.files[0]) onPhoto(e.target.files[0], false); e.target.value = ''; };
+$('file-cam').onchange = e => { if (e.target.files[0]) onPhoto(e.target.files[0], extraMode); e.target.value = ''; };
 /* ---------- flash (v1.1.0): on / auto / off, saved choice ---------- */
 function flashLabel() {
   const names = { on: '⚡ الفلاش: يعمل عند التصوير', auto: '⚡ الفلاش: تلقائي عند الظلام', off: '⚡ الفلاش: إيقاف' };
@@ -807,7 +849,7 @@ $('btn-shoot').onclick = async () => {
       cv0.width = v.videoWidth; cv0.height = v.videoHeight;
       cv0.getContext('2d').drawImage(v, 0, 0);
       ov.style.display = 'none'; stopCam();
-      cv0.toBlob(b => onPhoto(b, false), 'image/jpeg', 0.92);
+      cv0.toBlob(b => onPhoto(b, extraMode), 'image/jpeg', 0.92);
       return;
     }
   }
@@ -816,7 +858,7 @@ $('btn-shoot').onclick = async () => {
   cv.getContext('2d').drawImage(v, 0, 0);
   if (torchOn) await setTorch(false);
   stopCam();
-  cv.toBlob(b => onPhoto(b, false), 'image/jpeg', 0.92);
+  cv.toBlob(b => onPhoto(b, extraMode), 'image/jpeg', 0.92);
 };
 function stopCam() { if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; } }
 document.querySelectorAll('[data-back]').forEach(b => b.onclick = () => { stopCam(); show('scr-home'); });
@@ -825,21 +867,26 @@ document.querySelectorAll('[data-back]').forEach(b => b.onclick = () => { stopCa
 const viewer = (() => {
   const cv = $('gl'), gl = cv.getContext('webgl');
   if (!gl) return { setMesh() {} };
-  const vs = `attribute vec3 p; attribute vec3 n; uniform mat4 m; varying vec3 vn; varying vec3 vp;
-    void main(){ vn=n; vp=p; gl_Position=m*vec4(p,1.0); }`;
-  const fs = `precision mediump float; varying vec3 vn; varying vec3 vp;
-    void main(){ vec3 N=normalize(vn); vec3 L=normalize(vec3(0.4,0.7,0.8));
-    float d=max(dot(N,L),0.0); float fill=max(dot(N,normalize(vec3(-0.6,-0.2,0.5))),0.0)*0.25;
-    vec3 base=vec3(0.10,0.42,0.95); vec3 col=base*(0.28+0.72*d+fill);
-    gl_FragColor=vec4(col,1.0); }`;
+  const vs = `attribute vec3 p; attribute vec3 n; attribute vec3 c;
+    uniform mat4 m; uniform mat3 nm; varying vec3 vn; varying vec3 vc;
+    void main(){ vn=nm*n; vc=c; gl_Position=m*vec4(p,1.0); }`;
+  const fs = `precision mediump float; varying vec3 vn; varying vec3 vc;
+    void main(){ vec3 N=normalize(vn);
+    float key=max(dot(N,normalize(vec3(0.45,0.75,0.85))),0.0);
+    float fill=max(dot(N,normalize(vec3(-0.65,-0.15,0.55))),0.0)*0.38;
+    float rim=pow(1.0-max(N.z,0.0),2.2)*0.55;
+    vec3 H=normalize(normalize(vec3(0.45,0.75,0.85))+vec3(0.0,0.0,1.0));
+    float spec=pow(max(dot(N,H),0.0),42.0)*0.35;
+    vec3 col=vc*(0.34+0.78*key+fill)+vec3(0.55,0.75,1.0)*rim*0.35+spec;
+    gl_FragColor=vec4(min(col,vec3(1.0)),1.0); }`;
   function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
   const prog = gl.createProgram();
   gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
   gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
   gl.linkProgram(prog); gl.useProgram(prog);
   gl.enable(gl.DEPTH_TEST);
-  const locP = gl.getAttribLocation(prog, 'p'), locN = gl.getAttribLocation(prog, 'n'), locM = gl.getUniformLocation(prog, 'm');
-  const bufP = gl.createBuffer(), bufN = gl.createBuffer(), bufI = gl.createBuffer();
+  const locP = gl.getAttribLocation(prog, 'p'), locN = gl.getAttribLocation(prog, 'n'), locC = gl.getAttribLocation(prog, 'c'), locM = gl.getUniformLocation(prog, 'm'), locNM = gl.getUniformLocation(prog, 'nm');
+  const bufP = gl.createBuffer(), bufN = gl.createBuffer(), bufC = gl.createBuffer(), bufI = gl.createBuffer();
   let count = 0, centre = [0, 0, 0], radius = 50;
   let rx = -0.9, ry = 0.6, zoom = 1, panX = 0, panY = 0, vx = 0, vy = 0, spin = false;
   function setMesh(m) {
@@ -864,6 +911,9 @@ const viewer = (() => {
     radius = Math.max(...mx.map((v, c) => v - mn[c])) / 2 || 50;
     gl.bindBuffer(gl.ARRAY_BUFFER, bufP); gl.bufferData(gl.ARRAY_BUFFER, p, gl.STATIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, bufN); gl.bufferData(gl.ARRAY_BUFFER, normals, gl.STATIC_DRAW);
+    const cols = m.colors && m.colors.length === p.length ? m.colors
+      : new Float32Array(p.length).map((_, i) => [0.16, 0.42, 0.92][i % 3]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufC); gl.bufferData(gl.ARRAY_BUFFER, cols, gl.STATIC_DRAW);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufI); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
     count = idx.length;
     draw();
@@ -898,8 +948,11 @@ const viewer = (() => {
     gl.clearColor(0.02, 0.10, 0.26, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!count) return;
     gl.uniformMatrix4fv(locM, false, mat());
+    { const cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry);
+      gl.uniformMatrix3fv(locNM, false, new Float32Array([cy, 0, sy, sx * sy, cx, -sx * cy, -cx * sy, sx, cx * cy])); }
     gl.bindBuffer(gl.ARRAY_BUFFER, bufP); gl.enableVertexAttribArray(locP); gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 0, 0);
     gl.bindBuffer(gl.ARRAY_BUFFER, bufN); gl.enableVertexAttribArray(locN); gl.vertexAttribPointer(locN, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufC); gl.enableVertexAttribArray(locC); gl.vertexAttribPointer(locC, 3, gl.FLOAT, false, 0, 0);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufI);
     gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 0);
   }

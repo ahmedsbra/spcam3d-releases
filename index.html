@@ -96,7 +96,21 @@ video#cam{width:100%;border-radius:14px;background:#000}
       <button class="chip" id="btn-reanalyze">🔍 إعادة تحليل</button>
       <button class="chip" id="tool-add">🖌️ فرشاة إضافة</button>
       <button class="chip" id="tool-erase">🧽 فرشاة حذف</button>
-      <button class="chip" id="btn-multi">🖼️➕ صورة إضافية (عمق أفضل)</button>
+      <button class="chip" id="btn-multi">📐 زوايا متعددة (عمق أدق)</button>
+    </div>
+    <div id="angle-guide" style="display:none;background:#0003;border-radius:12px;padding:12px;margin:10px 0">
+      <b>📐 وضع الزوايا المتعددة</b>
+      <p class="note" id="angle-text"></p>
+      <div class="chips" id="angle-chips"></div>
+      <div class="row">
+        <button class="btn alt small" id="btn-angle-cam">📷 تصوير هذه الزاوية</button>
+        <button class="btn ghost small" id="btn-angle-gallery">🖼️ من المعرض</button>
+      </div>
+      <div class="row">
+        <button class="btn ghost small" id="btn-angle-skip">تخطي هذه الزاوية</button>
+        <button class="btn small" id="btn-angle-done">✅ إنهاء الزوايا</button>
+      </div>
+      <p class="note">صورة واحدة تعمل وحدها، وكل زاوية إضافية تحسّن تقدير العمق والسماكة. أبقِ القطعة في نفس المكان وحرّك الجوال حولها.</p>
     </div>
     <b>القطعة وحدها بعد التنقية</b>
     <canvas id="piece-canvas" class="view"></canvas>
@@ -143,7 +157,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
       <select id="opt-grid"><option value="90">خفيفة</option><option value="150">عالية</option><option value="220">فائقة</option></select>
     </label>
     <div class="stats" id="stats"></div>
-    <p class="note">المجسّم مغلق تماماً (watertight) بقاعدة مستوية، جاهز للتقطيع والطباعة. العمق من صورة واحدة تقديري من الشكل والإضاءة؛ الصور الإضافية من زوايا قريبة تحسّنه.</p>
+    <p class="note">المجسّم قشرة مغلقة تماماً (watertight) تحافظ على الفراغات والفتحات الداخلية دون ملئها، وبألوان القطعة نفسها. العمق من صورة واحدة تقديري من السماكة والظل والمنظور؛ وضع «زوايا متعددة» يحسّنه أكثر.</p>
   </div>
   <div class="card">
     <b>تصدير المجسّم</b>
@@ -171,7 +185,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v1.3.0 — للمبرمج: أحمد صبره 2027</footer>
+<footer>SpCam3d v1.4.0 — للمبرمج: أحمد صبره 2027</footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>

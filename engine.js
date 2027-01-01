@@ -206,95 +206,148 @@ function blur(src, w, h, r) {
   }
   return out;
 }
-/* depth profile 0..1 inside mask: domed by distance-to-edge + luminance detail */
+/* depth profile 0..1 inside mask — v1.4.0 smarter thickness:
+   local arm width (distance transform, sqrt scale so narrow arms/pole get
+   real thickness instead of flattening against the widest part) +
+   shape-from-shading (percentile-normalised blurred luminance, specular
+   ridges up, dark crevices down) + mild perspective (lower = closer) +
+   edge rolloff that keeps wall height at the boundary. */
 function estimateDepth(rgba, mask, w, h, detail) {
   const dist = distanceTransform(mask, w, h);
-  let maxD = 0; for (let p = 0; p < w * h; p++) maxD = Math.max(maxD, dist[p]);
-  maxD = Math.max(maxD, 1);
-  const lum = new Float32Array(w * h);
-  let lmin = 255, lmax = 0;
-  for (let p = 0; p < w * h; p++) if (mask[p]) {
-    const i = p * 4, l = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
-    lum[p] = l; lmin = Math.min(lmin, l); lmax = Math.max(lmax, l);
+  let minX=w,minY=h,maxX=-1,maxY=-1;
+  const lum = new Float32Array(w*h); const vals=[];
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!mask[p])continue;
+    if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;
+    const i=p*4,l=0.299*rgba[i]+0.587*rgba[i+1]+0.114*rgba[i+2];lum[p]=l;vals.push(l);}
+  if(maxX<0)return new Float32Array(w*h);
+  vals.sort((a,b)=>a-b);
+  const pct=q=>vals[Math.min(vals.length-1,Math.max(0,Math.floor(q*vals.length)))];
+  const lo=pct(0.05),hi=Math.max(pct(0.97),lo+1);
+  const lumB=blur(lum,w,h,2);
+  const bw=maxX-minX+1,bh=maxY-minY+1,diag=Math.hypot(bw,bh);
+  const ref=Math.max(6,diag*0.055); // dist at which a part is "full thickness"
+  let depth=new Float32Array(w*h);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!mask[p])continue;
+    const thick=Math.min(1,Math.sqrt(dist[p]/ref));           // arm/pole thickness
+    const shade=Math.min(1,Math.max(0,(lumB[p]-lo)/(hi-lo))); // 0 crevice..1 ridge
+    const spec=shade>0.82?(shade-0.82)*1.4:0;                 // specular ridge lift
+    const persp=0.94+0.12*((y-minY)/Math.max(1,bh));          // lower in frame = closer
+    const roll=0.38+0.62*Math.min(1,dist[p]/4);             // rounded edge, wall kept
+    let d=(0.34+0.66*thick)*(0.80+0.34*shade+spec)*persp*roll;
+    d=(1-detail)*d+detail*(0.25+0.75*thick)*(0.65+0.55*shade)*roll;
+    depth[p]=Math.min(1,Math.max(0.16,d));
   }
-  const lr = Math.max(lmax - lmin, 1);
-  let depth = new Float32Array(w * h);
-  for (let p = 0; p < w * h; p++) {
-    if (!mask[p]) { depth[p] = 0; continue; }
-    const dome = Math.pow(Math.min(dist[p] / (maxD * 0.55), 1), 0.65);
-    const det = (lum[p] - lmin) / lr;
-    depth[p] = Math.min(1, Math.max(0.06, (1 - detail) * dome + detail * (0.35 + 0.65 * det) * Math.min(1, dist[p] / 3)));
-  }
-  depth = blur(depth, w, h, 2);
-  for (let p = 0; p < w * h; p++) if (!mask[p]) depth[p] = 0;
+  // gentle blur inside mask only (renormalised) so voids/edges stay crisp
+  const bl=blur(depth,w,h,1),bm=blur(Float32Array.from(mask),w,h,1);
+  for(let p=0;p<w*h;p++)depth[p]=mask[p]?Math.min(1,bl[p]/Math.max(bm[p],0.25)*0.5+depth[p]*0.5):0;
   return depth;
 }
 
-/* ---------- watertight heightfield mesh ---------- */
-/* opts: widthMM (real width of piece bbox), depthMM, baseMM, grid (max cells
-   on long side), smooth (0..1), flatBack. Returns positions/indices + stats. */
+/* v1.4.0 true shell mesh: top surface only where the mask is, bottom
+   surface under the same cells, side walls on every boundary edge —
+   including inner hole/opening boundaries, so a clamp's inner void stays
+   OPEN and the two arms never merge into a slab. Watertight.
+   opts: widthMM, depthMM, baseMM (bottom thickness), grid, smooth,
+   rgba (optional, for vertex colours — black lifted, red pads kept). */
+function liftColor(r,g,b){
+  // lift near-black so detail survives display/export, keep hue; boost reds
+  const mx=Math.max(r,g,b);
+  let R=r/255,G=g/255,B=b/255;
+  const lift=0.16*(1-mx/255);
+  R+=lift;G+=lift;B+=lift*1.05;
+  if(r>70&&r>g*1.7&&r>b*1.7){R=Math.min(1,R*1.25+0.08);G*=0.75;B*=0.75;}
+  else if(r>b*1.25&&mx<190){const gr=(R+G+B)/3;R=R*0.45+gr*0.55;G=G*0.6+gr*0.4;B=B*0.7+gr*0.3;} // kill warm floor cast on dark parts
+  return [Math.min(1,R),Math.min(1,G),Math.min(1,B)];
+}
 function buildMesh(mask, depth, w, h, opts) {
-  opts = Object.assign({ widthMM: 60, depthMM: 12, baseMM: 2, grid: 150, smooth: 0.5 }, opts || {});
-  let minX = w, minY = h, maxX = -1, maxY = -1;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (mask[y * w + x]) {
-    if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
-  }
-  if (maxX < 0) throw new Error('empty mask');
-  const pieceW = maxX - minX + 1;
-  const margin = Math.max(2, Math.round(Math.max(maxX - minX, maxY - minY) * 0.03));
-  minX = Math.max(0, minX - margin); minY = Math.max(0, minY - margin);
-  maxX = Math.min(w - 1, maxX + margin); maxY = Math.min(h - 1, maxY + margin);
-  const bw = maxX - minX + 1, bh = maxY - minY + 1;
-  const step = Math.max(1, Math.ceil(Math.max(bw, bh) / opts.grid));
-  const nx = Math.floor((bw - 1) / step) + 1, ny = Math.floor((bh - 1) / step) + 1;
-  const mmPerPx = opts.widthMM / pieceW;
-  const heights = new Float32Array(nx * ny);
-  for (let gy = 0; gy < ny; gy++) for (let gx = 0; gx < nx; gx++) {
-    // average depth over the cell footprint
-    let s = 0, n = 0;
-    for (let dy = 0; dy < step; dy++) for (let dx = 0; dx < step; dx++) {
-      const x = Math.min(w - 1, minX + gx * step + dx), y = Math.min(h - 1, minY + gy * step + dy);
-      s += depth[y * w + x]; n++;
+  opts = Object.assign({ widthMM: 60, depthMM: 14, baseMM: 2, grid: 150, smooth: 0.5, rgba: null }, opts || {});
+  let minX=w,minY=h,maxX=-1,maxY=-1;
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){
+    if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;}
+  if(maxX<0)throw new Error('empty mask');
+  const pieceW=maxX-minX+1;
+  const bw=maxX-minX+1,bh=maxY-minY+1;
+  const step=Math.max(1,Math.ceil(Math.max(bw,bh)/opts.grid));
+  const nx=Math.ceil(bw/step),ny=Math.ceil(bh/step);
+  const mmPerPx=opts.widthMM/pieceW,cellMM=step*mmPerPx;
+  const active=new Uint8Array(nx*ny),heights=new Float32Array(nx*ny);
+  const cellCol=new Float32Array(nx*ny*3);
+  for(let gy=0;gy<ny;gy++)for(let gx=0;gx<nx;gx++){
+    let cov=0,n=0,ds=0,cr=0,cg=0,cb=0;
+    for(let dy=0;dy<step;dy++)for(let dx=0;dx<step;dx++){
+      const x=minX+gx*step+dx,y=minY+gy*step+dy;
+      if(x>maxX||y>maxY)continue;n++;
+      const p=y*w+x;if(!mask[p])continue;cov++;ds+=depth[p];
+      if(opts.rgba){const i=p*4;cr+=opts.rgba[i];cg+=opts.rgba[i+1];cb+=opts.rgba[i+2];}
     }
-    heights[gy * nx + gx] = s / n;
+    const c=gy*nx+gx;
+    active[c]=(n&&cov/n>=0.28)?1:0;               // thin arms survive, voids stay void
+    heights[c]=cov?ds/cov:0;
+    const col=opts.rgba&&cov?liftColor(cr/cov,cg/cov,cb/cov):[0.16,0.42,0.92];
+    cellCol[c*3]=col[0];cellCol[c*3+1]=col[1];cellCol[c*3+2]=col[2];
   }
-  // Laplacian smoothing of heights
-  const passes = Math.round(opts.smooth * 6);
-  for (let it = 0; it < passes; it++) {
-    const src = Float32Array.from(heights);
-    for (let gy = 1; gy < ny - 1; gy++) for (let gx = 1; gx < nx - 1; gx++) {
-      const p = gy * nx + gx;
-      heights[p] = src[p] * 0.5 + 0.125 * (src[p - 1] + src[p + 1] + src[p - nx] + src[p + nx]);
+  // smoothing across active neighbours only — never across a void
+  const passes=Math.round(opts.smooth*5);
+  for(let it=0;it<passes;it++){
+    const src=Float32Array.from(heights);
+    for(let gy=0;gy<ny;gy++)for(let gx=0;gx<nx;gx++){
+      const c=gy*nx+gx;if(!active[c])continue;
+      let s=src[c]*2,n=2;
+      for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){
+        const xx=gx+dx,yy=gy+dy;
+        if(xx>=0&&yy>=0&&xx<nx&&yy<ny&&active[yy*nx+xx]){s+=src[yy*nx+xx];n++;}
+      }
+      heights[c]=s/n;
     }
   }
-  const pos = [];
-  const cellMM = step * mmPerPx;
-  for (let gy = 0; gy < ny; gy++) for (let gx = 0; gx < nx; gx++) {
-    pos.push(gx * cellMM, (ny - 1 - gy) * cellMM, opts.baseMM + heights[gy * nx + gx] * opts.depthMM);
+  // vertices: top grid (nx+1)x(ny+1), bottom grid; only used ones emitted
+  const pos=[],col=[],idx=[];
+  const topId=new Int32Array((nx+1)*(ny+1)).fill(-1);
+  const botId=new Int32Array((nx+1)*(ny+1)).fill(-1);
+  function vertex(gx,gy,top,cell){
+    const map=top?topId:botId,k=gy*(nx+1)+gx;
+    if(map[k]>=0)return map[k];
+    // height/color: average of adjacent active cells
+    let hs=0,hn=0,cr=0,cg=0,cb=0;
+    for(const[dx,dy]of[[-1,-1],[0,-1],[-1,0],[0,0]]){
+      const cx=gx+dx,cy=gy+dy;
+      if(cx<0||cy<0||cx>=nx||cy>=ny)continue;
+      const c=cy*nx+cx;if(!active[c])continue;
+      hs+=heights[c];hn++;cr+=cellCol[c*3];cg+=cellCol[c*3+1];cb+=cellCol[c*3+2];
+    }
+    if(!hn){const c=cell;hs=heights[c];hn=1;cr=cellCol[c*3];cg=cellCol[c*3+1];cb=cellCol[c*3+2];}
+    const topZ=opts.baseMM+(hs/hn)*opts.depthMM;
+    const z=top?topZ:topZ*0.42; // underside follows the top: shell, not slab
+    pos.push(gx*cellMM,(ny-gy)*cellMM,z);
+    const f=top?1:0.55;
+    col.push(cr/hn*f,cg/hn*f,cb/hn*f);
+    map[k]=pos.length/3-1;return map[k];
   }
-  const idx = [];
-  for (let gy = 0; gy < ny - 1; gy++) for (let gx = 0; gx < nx - 1; gx++) {
-    const a = gy * nx + gx, b = a + 1, c = a + nx, d = c + 1;
-    idx.push(a, c, b, b, c, d);
+  const isActive=(gx,gy)=>gx>=0&&gy>=0&&gx<nx&&gy<ny&&!!active[gy*nx+gx];
+  for(let gy=0;gy<ny;gy++)for(let gx=0;gx<nx;gx++){
+    if(!active[gy*nx+gx])continue;
+    const cell=gy*nx+gx;
+    const t00=vertex(gx,gy,1,cell),t10=vertex(gx+1,gy,1,cell),
+          t01=vertex(gx,gy+1,1,cell),t11=vertex(gx+1,gy+1,1,cell);
+    const b00=vertex(gx,gy,0,cell),b10=vertex(gx+1,gy,0,cell),
+          b01=vertex(gx,gy+1,0,cell),b11=vertex(gx+1,gy+1,0,cell);
+    idx.push(t00,t01,t10, t10,t01,t11);       // top
+    idx.push(b00,b10,b01, b10,b11,b01);       // bottom (reversed)
+    // side walls on boundary edges (outer + inner void boundaries)
+    const walls=[
+      [!isActive(gx,gy-1),t00,t10,b00,b10],
+      [!isActive(gx,gy+1),t11,t01,b11,b01],
+      [!isActive(gx-1,gy),t01,t00,b01,b00],
+      [!isActive(gx+1,gy),t10,t11,b10,b11],
+    ];
+    for(const[open,ta,tb,ba,bb]of walls)if(open)idx.push(ta,tb,bb, ta,bb,ba);
   }
-  // perimeter ring -> bottom fan (closed solid)
-  const ring = [];
-  for (let gx = 0; gx < nx; gx++) ring.push(gx);
-  for (let gy = 1; gy < ny; gy++) ring.push(gy * nx + nx - 1);
-  for (let gx = nx - 2; gx >= 0; gx--) ring.push((ny - 1) * nx + gx);
-  for (let gy = ny - 2; gy >= 1; gy--) ring.push(gy * nx);
-  const bottomStart = pos.length / 3;
-  for (const v of ring) pos.push(pos[v * 3], pos[v * 3 + 1], 0);
-  const centre = pos.length / 3;
-  pos.push((nx - 1) * cellMM / 2, (ny - 1) * cellMM / 2, 0);
-  for (let i = 0; i < ring.length; i++) {
-    const j = (i + 1) % ring.length;
-    const t0 = ring[i], t1 = ring[j], b0 = bottomStart + i, b1 = bottomStart + j;
-    idx.push(t0, t1, b1, t0, b1, b0);       // side wall
-    idx.push(b0, b1, centre);               // bottom fan
-  }
-  const positions = new Float32Array(pos), indices = new Uint32Array(idx);
-  return { positions, indices, stats: meshStats(positions, indices) };
+  const positions=new Float32Array(pos),indices=new Uint32Array(idx);
+  const colors=new Float32Array(col);
+  const stats=meshStats(positions,indices);
+  let voidCells=0;for(let c=0;c<nx*ny;c++)if(!active[c])voidCells++;
+  stats.voidRatio=voidCells/(nx*ny);
+  return { positions, indices, colors, stats };
 }
 function meshStats(positions, indices) {
   let min = [1e18, 1e18, 1e18], max = [-1e18, -1e18, -1e18], vol = 0;
@@ -343,20 +396,27 @@ function exportSTL(mesh) {
   return new Uint8Array(buf);
 }
 function exportOBJ(mesh) {
-  const { positions: p, indices: idx } = mesh;
+  const { positions: p, indices: idx, colors: c } = mesh;
   let s = '# SpCam3d - Ahmed Sabra 2027\n';
-  for (let i = 0; i < p.length; i += 3) s += `v ${p[i].toFixed(4)} ${p[i + 1].toFixed(4)} ${p[i + 2].toFixed(4)}\n`;
+  for (let i = 0; i < p.length; i += 3) s += `v ${p[i].toFixed(4)} ${p[i + 1].toFixed(4)} ${p[i + 2].toFixed(4)}` +
+    (c ? ` ${c[i].toFixed(3)} ${c[i + 1].toFixed(3)} ${c[i + 2].toFixed(3)}` : '') + '\n';
   for (let t = 0; t < idx.length; t += 3) s += `f ${idx[t] + 1} ${idx[t + 1] + 1} ${idx[t + 2] + 1}\n`;
   return new TextEncoder().encode(s);
 }
 function exportPLY(mesh) {
-  const { positions: p, indices: idx } = mesh;
-  const head = `ply\nformat binary_little_endian 1.0\ncomment SpCam3d - Ahmed Sabra 2027\nelement vertex ${p.length / 3}\nproperty float x\nproperty float y\nproperty float z\nelement face ${idx.length / 3}\nproperty list uchar int vertex_indices\nend_header\n`;
+  const { positions: p, indices: idx, colors: c } = mesh;
+  const head = `ply\nformat binary_little_endian 1.0\ncomment SpCam3d - Ahmed Sabra 2027\nelement vertex ${p.length / 3}\nproperty float x\nproperty float y\nproperty float z\n` +
+    (c ? `property uchar red\nproperty uchar green\nproperty uchar blue\n` : '') +
+    `element face ${idx.length / 3}\nproperty list uchar int vertex_indices\nend_header\n`;
   const hb = new TextEncoder().encode(head);
-  const buf = new ArrayBuffer(hb.length + p.length * 4 + (idx.length / 3) * 13);
+  const vbytes = c ? 15 : 12;
+  const buf = new ArrayBuffer(hb.length + (p.length / 3) * vbytes + (idx.length / 3) * 13);
   const u8 = new Uint8Array(buf); u8.set(hb, 0);
   const dv = new DataView(buf); let o = hb.length;
-  for (let i = 0; i < p.length; i++) { dv.setFloat32(o, p[i], true); o += 4; }
+  for (let i = 0; i < p.length; i += 3) {
+    for (let k = 0; k < 3; k++) { dv.setFloat32(o, p[i + k], true); o += 4; }
+    if (c) for (let k = 0; k < 3; k++) { dv.setUint8(o, Math.round(Math.min(1, c[i + k]) * 255)); o += 1; }
+  }
   for (let t = 0; t < idx.length; t += 3) {
     dv.setUint8(o, 3); o += 1;
     for (let k = 0; k < 3; k++) { dv.setInt32(o, idx[t + k], true); o += 4; }
@@ -379,23 +439,26 @@ function exportGLB(mesh) {
   for (let i = 0; i < p.length; i += 3) for (let c = 0; c < 3; c++) {
     min[c] = Math.min(min[c], p[i + c]); max[c] = Math.max(max[c], p[i + c]);
   }
-  const binLen = p.byteLength + normals.byteLength + idx.byteLength;
+  const cols = mesh.colors || null;
+  const binLen = p.byteLength + normals.byteLength + (cols ? cols.byteLength : 0) + idx.byteLength;
   const pad = (4 - binLen % 4) % 4;
   const gltf = {
     asset: { version: '2.0', generator: 'SpCam3d - Ahmed Sabra 2027' },
     scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, name: 'SpCam3d' }],
-    meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }] }],
-    materials: [{ pbrMetallicRoughness: { baseColorFactor: [0.15, 0.45, 0.95, 1], metallicFactor: 0.1, roughnessFactor: 0.6 } }],
+    meshes: [{ primitives: [{ attributes: cols ? { POSITION: 0, NORMAL: 1, COLOR_0: 3 } : { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }] }],
+    materials: [{ pbrMetallicRoughness: { baseColorFactor: cols ? [1, 1, 1, 1] : [0.15, 0.45, 0.95, 1], metallicFactor: 0.1, roughnessFactor: 0.6 } }],
     buffers: [{ byteLength: binLen + pad }],
     bufferViews: [
       { buffer: 0, byteOffset: 0, byteLength: p.byteLength },
       { buffer: 0, byteOffset: p.byteLength, byteLength: normals.byteLength },
-      { buffer: 0, byteOffset: p.byteLength + normals.byteLength, byteLength: idx.byteLength }
+      { buffer: 0, byteOffset: p.byteLength + normals.byteLength + (cols ? cols.byteLength : 0), byteLength: idx.byteLength },
+      ...(cols ? [{ buffer: 0, byteOffset: p.byteLength + normals.byteLength, byteLength: cols.byteLength }] : [])
     ],
     accessors: [
       { bufferView: 0, componentType: 5126, count: p.length / 3, type: 'VEC3', min, max },
       { bufferView: 1, componentType: 5126, count: p.length / 3, type: 'VEC3' },
-      { bufferView: 2, componentType: 5125, count: idx.length, type: 'SCALAR' }
+      { bufferView: 2, componentType: 5125, count: idx.length, type: 'SCALAR' },
+      ...(cols ? [{ bufferView: 3, componentType: 5126, count: p.length / 3, type: 'VEC3' }] : [])
     ]
   };
   let json = JSON.stringify(gltf);
@@ -409,7 +472,8 @@ function exportGLB(mesh) {
   dv.setUint32(bo, binLen + pad, true); dv.setUint32(bo + 4, 0x004E4942, true);
   u8.set(new Uint8Array(p.buffer, p.byteOffset, p.byteLength), bo + 8);
   u8.set(new Uint8Array(normals.buffer), bo + 8 + p.byteLength);
-  u8.set(new Uint8Array(idx.buffer, idx.byteOffset, idx.byteLength), bo + 8 + p.byteLength + normals.byteLength);
+  if (cols) u8.set(new Uint8Array(cols.buffer, cols.byteOffset, cols.byteLength), bo + 8 + p.byteLength + normals.byteLength);
+  u8.set(new Uint8Array(idx.buffer, idx.byteOffset, idx.byteLength), bo + 8 + p.byteLength + normals.byteLength + (cols ? cols.byteLength : 0));
   return u8;
 }
 /* minimal ZIP (store) writer for 3MF */
