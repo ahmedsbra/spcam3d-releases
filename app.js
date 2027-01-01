@@ -4,8 +4,11 @@ window.__spcamReady = true;
 const $ = id => document.getElementById(id);
 const E = window.SpCamEngine;
 const settings = Object.assign(
-  { width: 60, depth: 14, smooth: 55, detail: 35, baseOn: true, base: 2, grid: 150, flash: 'on' },
+  { width: 60, depth: 11, smooth: 35, detail: 35, baseOn: true, base: 2, grid: 170, flash: 'on' },
   JSON.parse(localStorage.getItem('spcam3d-settings') || '{}'));
+// v1.5.0: saved 100% smoothness melted Ahmed's holder — clamp on load
+settings.smooth=Math.min(45,Math.max(0,settings.smooth??35));
+settings.depth=Math.min(24,Math.max(2,settings.depth??11));
 function saveSettings() { localStorage.setItem('spcam3d-settings', JSON.stringify(settings)); }
 function toast(msg) { const t = $('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 3400); }
 function show(id) { document.querySelectorAll('.screen').forEach(s => s.classList.toggle('on', s.id === id)); window.scrollTo(0, 0); }
@@ -199,7 +202,7 @@ async function loadImageSource(source) {
   const seq = ++photoLoadSeq;
   if (typeof segJob !== 'undefined' && segJob && !segJob.done) cancelSegJob();
   clearTimeout(saveTimer);
-  const maxDim = IS_IOS ? 256 : 640;
+  const maxDim = IS_IOS ? 512 : 768; // v1.5.0 balanced: 256 melted edges
   let bmp = null, target = null;
   if (source && source.slice && source.size) {
     const dim = await imageHeaderSize(source);
@@ -899,7 +902,7 @@ function rebuild() {
   mesh = E.buildMesh(mask, depth, img.w, img.h, {
     widthMM: settings.width, depthMM: settings.depth,
     baseMM: settings.baseOn ? settings.base : 0.4,
-    grid: IS_IOS ? Math.min(settings.grid, 110) : settings.grid, smooth: settings.smooth / 100, rgba: img.rgba
+    grid: IS_IOS ? Math.min(settings.grid, 170) : settings.grid, smooth: settings.smooth / 100, rgba: img.rgba
   });
   const s = mesh.stats;
   $('stats').innerHTML =
@@ -914,7 +917,13 @@ $('btn-build').onclick = async () => {
   segStatus('حُفظ الفصل في مشاريعي ✅ جارٍ بناء المجسّم…');
   await saveProjectNow('seg').catch(() => {});
   await freeHeavyModels(); // Safari: models out before viewer
-  show('scr-view'); requestAnimationFrame(rebuild);
+  show('scr-view');
+  // v1.5.0: generation on Ahmed's PC by default, phone only displays;
+  // balanced phone mesh is the instant preview + offline fallback.
+  rebuild(); viewer.reset();
+  const h = await checkServer(false);
+  if (h) serverGenerate(true);
+  else toast('كمبيوترك غير متاح — مجسّم هاتف متوازن يحفظ الحواف، وسيولّد على الكمبيوتر عند عودته');
 };
 $('btn-back-seg').onclick = () => show('scr-seg');
 
@@ -942,7 +951,13 @@ function settingsChanged() {
   settings.base = +$('opt-base').value;
   settings.grid = +$('opt-grid').value;
   saveSettings(); bindSettings(); autosave(mesh ? 'mesh' : 'seg');
-  clearTimeout(rebuildTimer); rebuildTimer = setTimeout(rebuild, 180);
+  clearTimeout(rebuildTimer); rebuildTimer = setTimeout(() => {
+    rebuild();
+    if (serverOnline && serverVersion >= '1.5.0' && img && mask) {
+      clearTimeout(window.__srvTimer);
+      window.__srvTimer = setTimeout(() => serverGenerate(true), 1200);
+    }
+  }, 180);
 }
 for (const id of ['opt-width', 'opt-depth', 'opt-smooth', 'opt-detail', 'opt-base-on', 'opt-base', 'opt-grid'])
   $(id).addEventListener('input', settingsChanged);
@@ -1117,7 +1132,7 @@ const viewer = (() => {
     float fill=max(dot(N,normalize(vec3(-0.65,-0.15,0.55))),0.0)*0.38;
     float rim=pow(1.0-max(N.z,0.0),2.2)*0.55;
     vec3 H=normalize(normalize(vec3(0.45,0.75,0.85))+vec3(0.0,0.0,1.0));
-    float spec=pow(max(dot(N,H),0.0),42.0)*0.35;
+    float spec=pow(max(dot(N,H),0.0),42.0)*0.12;
     vec3 col=vc*(0.34+0.78*key+fill)+vec3(0.55,0.75,1.0)*rim*0.35+spec;
     gl_FragColor=vec4(min(col,vec3(1.0)),1.0); }`;
   function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
@@ -1129,7 +1144,7 @@ const viewer = (() => {
   const locP = gl.getAttribLocation(prog, 'p'), locN = gl.getAttribLocation(prog, 'n'), locC = gl.getAttribLocation(prog, 'c'), locM = gl.getUniformLocation(prog, 'm'), locNM = gl.getUniformLocation(prog, 'nm');
   const bufP = gl.createBuffer(), bufN = gl.createBuffer(), bufC = gl.createBuffer(), bufI = gl.createBuffer();
   let count = 0, centre = [0, 0, 0], radius = 50;
-  let rx = -0.9, ry = 0.6, zoom = 1, panX = 0, panY = 0, vx = 0, vy = 0, spin = false;
+  let rx = -0.14, ry = 0.14, zoom = 1, panX = 0, panY = 0, vx = 0, vy = 0, spin = false; // v1.5.0 photo angle first
   function setMesh(m) {
     const p = m.positions, idx = m.indices;
     const normals = new Float32Array(p.length);
@@ -1228,7 +1243,7 @@ const viewer = (() => {
   const endPointer = e => { pointers.delete(e.pointerId); lastPinch = 0; };
   cv.addEventListener('pointerup', endPointer);
   cv.addEventListener('pointercancel', endPointer);
-  function reset() { rx = -0.9; ry = 0.6; zoom = 1; panX = panY = 0; draw(); }
+  function reset() { rx = -0.14; ry = 0.14; zoom = 1; panX = panY = 0; draw(); } // back to photo angle
   (function loop() {
     requestAnimationFrame(loop);
     if (!$('scr-view').classList.contains('on')) return;
@@ -1271,7 +1286,7 @@ if (!serverToken) {
     b => b.toString(16).padStart(2, '0')).join('');
   localStorage.setItem('spcam3d-token', serverToken);
 }
-let serverOnline = false, lastSyncHash = '';
+let serverOnline = false, lastSyncHash = '', serverVersion = '';
 async function serverFetch(path, opts) {
   const r = await fetch(SERVER_URL + path, Object.assign({}, opts, {
     headers: Object.assign({ 'Content-Type': 'application/json', 'X-Spcam-Token': serverToken },
@@ -1289,7 +1304,7 @@ async function checkServer(announce) {
   const el = $('server-status');
   try {
     const h = await serverFetch('/health');
-    serverOnline = true;
+    serverOnline = true; serverVersion = h.version || '';
     const eng = h.engines && h.engines.triposr && h.engines.triposr.available
       ? ' + TripoSR' : '';
     if (el) el.textContent = '✅ كمبيوترك متصل — خادم SpCam3d v' + h.version +
@@ -1346,7 +1361,7 @@ async function pullServerProjects() {
     await renderProjects(); show('scr-projects');
   } catch (e) { toast('تعذّر جلب مشاريع الكمبيوتر — تأكد أنه يعمل'); }
 }
-async function serverGenerate() {
+async function serverGenerate(auto) {
   if (!img || !mask) return toast('افصل القطعة أولاً');
   await saveProjectNow('mesh'); await syncProjectToServer();
   const box = $('job-box'); box.style.display = 'block';
@@ -1365,7 +1380,7 @@ async function serverGenerate() {
       rgba: bytesToB64(new Uint8Array(img.rgba.buffer, img.rgba.byteOffset, img.rgba.byteLength)),
       mask: bytesToB64(mask), points: posPoints,
       piece: await blobB64(piece),
-      settings: Object.assign({}, settings, { grid: Math.max(220, settings.grid || 220) })
+      settings: Object.assign({}, settings, { grid: 320, smooth: Math.min(45, settings.smooth), depth: Math.min(24, settings.depth) })
     }) });
     for (;;) {
       await sleep(400);
@@ -1380,7 +1395,31 @@ async function serverGenerate() {
           '<a class="btn small alt" style="text-decoration:none" href="' + SERVER_URL +
           '/api/files/' + currentProjectId + '/model.' + fmt + '?token=' + serverToken +
           '">⬇️ ' + fmt.toUpperCase() + '</a>').join('');
-        toast('المجسّم العالي جاهز على كمبيوترك ✅');
+        // v1.5.0: display the PC-generated mesh itself on the phone
+        try {
+          const r = await fetch(SERVER_URL + '/api/files/' + currentProjectId +
+            '/mesh.bin?token=' + serverToken);
+          if (!r.ok) throw new Error('no mesh.bin');
+          const buf = await r.arrayBuffer(), dv = new DataView(buf);
+          if (String.fromCharCode(...new Uint8Array(buf, 0, 4)) !== 'SPC1') throw new Error('bad mesh');
+          const nv = dv.getUint32(4, true), ni = dv.getUint32(8, true);
+          let o = 12;
+          const positions = new Float32Array(buf.slice(o, o + nv * 12)); o += nv * 12;
+          const colors = new Float32Array(buf.slice(o, o + nv * 12)); o += nv * 12;
+          const indices = new Uint32Array(buf.slice(o, o + ni * 4));
+          mesh = { positions, colors, indices, stats: st };
+          viewer.setMesh(mesh); viewer.reset(); // photo angle first
+          if (st) $('stats').innerHTML =
+            `<div>الأبعاد (كمبيوترك)<br><b>${st.sizeMM.map(v => v.toFixed(1)).join(' × ')} مم</b></div>` +
+            `<div>الحجم<br><b>${(st.volumeMM3 / 1000).toFixed(1)} سم³</b></div>` +
+            `<div>المثلثات<br><b>${st.triangles.toLocaleString('ar')}</b></div>` +
+            `<div>صلاحية الطباعة<br><b>${st.watertight ? '✅ مغلق تماماً' : '⚠️ حواف مفتوحة ' + st.openEdges}</b></div>`;
+          autosave('mesh');
+          toast('وُلّد على كمبيوترك بدقة عالية ✅ هذا مجسّمه معروضاً');
+        } catch (e) {
+          toast(auto ? 'مجسّم الهاتف المتوازن معروض — خادم كمبيوترك يحتاج تحديث v1.5.0 ليعرض مجسّمه هنا'
+                     : 'المجسّم العالي جاهز للتنزيل ✅ ولعرضه هنا حدّث خادم كمبيوترك إلى v1.5.0');
+        }
         return;
       }
       if (j.status === 'error') { setJob(j.progress, '⚠️ ' + j.stage); return; }
@@ -1391,5 +1430,5 @@ async function serverGenerate() {
 }
 if ($('btn-server-check')) $('btn-server-check').onclick = () => checkServer(true);
 if ($('btn-server-pull')) $('btn-server-pull').onclick = pullServerProjects;
-if ($('btn-server-gen')) $('btn-server-gen').onclick = serverGenerate;
+if ($('btn-server-gen')) $('btn-server-gen').onclick = () => serverGenerate(false);
 if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) el.textContent='وضع الاسترجاع الآمن: لا نماذج ولا خادم — مشاريعك المحفوظة فقط.'; }

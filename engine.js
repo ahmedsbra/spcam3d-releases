@@ -206,12 +206,13 @@ function blur(src, w, h, r) {
   }
   return out;
 }
-/* depth profile 0..1 inside mask — v1.4.0 smarter thickness:
-   local arm width (distance transform, sqrt scale so narrow arms/pole get
-   real thickness instead of flattening against the widest part) +
-   shape-from-shading (percentile-normalised blurred luminance, specular
-   ridges up, dark crevices down) + mild perspective (lower = closer) +
-   edge rolloff that keeps wall height at the boundary. */
+/* depth profile 0..1 inside mask — v1.5.0 anti-melt:
+   Ahmed's holder came out as a molten metal blob: specular highlights
+   were lifted into depth bumps, shading swung depth too far, and
+   100% smoothing erased the arms. Now depth is mostly local thickness
+   (distance transform, plateau so narrow arms/pole stay solid),
+   shading only nudges it, specular lift is gone, and the edge rolloff
+   is gentle so walls and the clamp void stay crisp. */
 function estimateDepth(rgba, mask, w, h, detail) {
   const dist = distanceTransform(mask, w, h);
   let minX=w,minY=h,maxX=-1,maxY=-1;
@@ -225,21 +226,19 @@ function estimateDepth(rgba, mask, w, h, detail) {
   const lo=pct(0.05),hi=Math.max(pct(0.97),lo+1);
   const lumB=blur(lum,w,h,2);
   const bw=maxX-minX+1,bh=maxY-minY+1,diag=Math.hypot(bw,bh);
-  const ref=Math.max(6,diag*0.055); // dist at which a part is "full thickness"
+  const ref=Math.max(5,diag*0.028); // dist where a part reaches full thickness
+  const shadeAmp=0.05+0.10*Math.min(1,Math.max(0,detail||0)); // detail nudges, never sculpts
   let depth=new Float32Array(w*h);
   for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!mask[p])continue;
-    const thick=Math.min(1,Math.sqrt(dist[p]/ref));           // arm/pole thickness
-    const shade=Math.min(1,Math.max(0,(lumB[p]-lo)/(hi-lo))); // 0 crevice..1 ridge
-    const spec=shade>0.82?(shade-0.82)*1.4:0;                 // specular ridge lift
-    const persp=0.94+0.12*((y-minY)/Math.max(1,bh));          // lower in frame = closer
-    const roll=0.38+0.62*Math.min(1,dist[p]/4);             // rounded edge, wall kept
-    let d=(0.34+0.66*thick)*(0.80+0.34*shade+spec)*persp*roll;
-    d=(1-detail)*d+detail*(0.25+0.75*thick)*(0.65+0.55*shade)*roll;
-    depth[p]=Math.min(1,Math.max(0.16,d));
+    const thick=0.52+0.48*(1-Math.exp(-dist[p]/ref));        // arm/pole plateau
+    const shade=Math.min(1,Math.max(0,(lumB[p]-lo)/(hi-lo)));
+    const roll=0.74+0.26*Math.min(1,dist[p]/3);              // crisp wall, slight round
+    const d=thick*(1-shadeAmp+2*shadeAmp*shade)*roll;
+    depth[p]=Math.min(1,Math.max(0.34,d));
   }
-  // gentle blur inside mask only (renormalised) so voids/edges stay crisp
+  // very gentle blur inside mask only so voids/edges stay crisp
   const bl=blur(depth,w,h,1),bm=blur(Float32Array.from(mask),w,h,1);
-  for(let p=0;p<w*h;p++)depth[p]=mask[p]?Math.min(1,bl[p]/Math.max(bm[p],0.25)*0.5+depth[p]*0.5):0;
+  for(let p=0;p<w*h;p++)depth[p]=mask[p]?Math.min(1,bl[p]/Math.max(bm[p],0.25)*0.3+depth[p]*0.7):0;
   return depth;
 }
 
@@ -253,14 +252,17 @@ function liftColor(r,g,b){
   // lift near-black so detail survives display/export, keep hue; boost reds
   const mx=Math.max(r,g,b);
   let R=r/255,G=g/255,B=b/255;
-  const lift=0.16*(1-mx/255);
+  const lift=0.07*(1-mx/255); // v1.5.0: black stays black, no molten grey
   R+=lift;G+=lift;B+=lift*1.05;
   if(r>70&&r>g*1.7&&r>b*1.7){R=Math.min(1,R*1.25+0.08);G*=0.75;B*=0.75;}
   else if(r>b*1.25&&mx<190){const gr=(R+G+B)/3;R=R*0.45+gr*0.55;G=G*0.6+gr*0.4;B=B*0.7+gr*0.3;} // kill warm floor cast on dark parts
   return [Math.min(1,R),Math.min(1,G),Math.min(1,B)];
 }
 function buildMesh(mask, depth, w, h, opts) {
-  opts = Object.assign({ widthMM: 60, depthMM: 14, baseMM: 2, grid: 150, smooth: 0.5, rgba: null }, opts || {});
+  opts = Object.assign({ widthMM: 60, depthMM: 11, baseMM: 2, grid: 150, smooth: 0.35, rgba: null }, opts || {});
+  // v1.5.0 anti-melt caps: depth proportional to width, smoothing capped
+  opts.depthMM=Math.min(opts.depthMM,Math.max(3,opts.widthMM*0.20));
+  opts.smooth=Math.min(0.45,Math.max(0,opts.smooth));
   let minX=w,minY=h,maxX=-1,maxY=-1;
   for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){
     if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;}
@@ -281,21 +283,35 @@ function buildMesh(mask, depth, w, h, opts) {
       if(opts.rgba){const i=p*4;cr+=opts.rgba[i];cg+=opts.rgba[i+1];cb+=opts.rgba[i+2];}
     }
     const c=gy*nx+gx;
-    active[c]=(n&&cov/n>=0.28)?1:0;               // thin arms survive, voids stay void
+    active[c]=(n&&cov/n>=0.36)?1:0;               // thin arms survive, voids stay void
     heights[c]=cov?ds/cov:0;
     const col=opts.rgba&&cov?liftColor(cr/cov,cg/cov,cb/cov):[0.16,0.42,0.92];
     cellCol[c*3]=col[0];cellCol[c*3+1]=col[1];cellCol[c*3+2]=col[2];
   }
-  // smoothing across active neighbours only — never across a void
-  const passes=Math.round(opts.smooth*5);
+  // v1.5.0: fill diagonal pinch points (checkerboard 2x2) so the shell
+  // is truly watertight; fills at most a corner cell, void stays open.
+  for(let it=0;it<4;it++){let changed=false;
+    for(let gy=0;gy<ny-1;gy++)for(let gx=0;gx<nx-1;gx++){
+      const a=gy*nx+gx,b=a+1,c2=a+nx,d2=c2+1;
+      if(active[a]&&active[d2]&&!active[b]&&!active[c2]){active[b]=1;heights[b]=(heights[a]+heights[d2])/2;changed=true;}
+      else if(active[b]&&active[c2]&&!active[a]&&!active[d2]){active[a]=1;heights[a]=(heights[b]+heights[c2])/2;changed=true;}
+    }
+    if(!changed)break;
+  }
+  // edge-preserving smoothing: capped passes, neighbours across a sharp
+  // height step barely count, so arms/void edges are never melted away.
+  const passes=Math.round(opts.smooth*4);
   for(let it=0;it<passes;it++){
     const src=Float32Array.from(heights);
     for(let gy=0;gy<ny;gy++)for(let gx=0;gx<nx;gx++){
       const c=gy*nx+gx;if(!active[c])continue;
-      let s=src[c]*2,n=2;
+      let s=src[c]*3,n=3;
       for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){
         const xx=gx+dx,yy=gy+dy;
-        if(xx>=0&&yy>=0&&xx<nx&&yy<ny&&active[yy*nx+xx]){s+=src[yy*nx+xx];n++;}
+        if(xx>=0&&yy>=0&&xx<nx&&yy<ny&&active[yy*nx+xx]){
+          const dh=src[yy*nx+xx]-src[c],wgt=Math.exp(-(dh/0.13)*(dh/0.13));
+          s+=src[yy*nx+xx]*wgt;n+=wgt;
+        }
       }
       heights[c]=s/n;
     }
@@ -316,8 +332,12 @@ function buildMesh(mask, depth, w, h, opts) {
       hs+=heights[c];hn++;cr+=cellCol[c*3];cg+=cellCol[c*3+1];cb+=cellCol[c*3+2];
     }
     if(!hn){const c=cell;hs=heights[c];hn=1;cr=cellCol[c*3];cg=cellCol[c*3+1];cb=cellCol[c*3+2];}
-    const topZ=opts.baseMM+(hs/hn)*opts.depthMM;
-    const z=top?topZ:topZ*0.42; // underside follows the top: shell, not slab
+    let hMax=0;for(const[dx,dy]of[[-1,-1],[0,-1],[-1,0],[0,0]]){
+      const cx=gx+dx,cy=gy+dy;
+      if(cx>=0&&cy>=0&&cx<nx&&cy<ny&&active[cy*nx+cx])hMax=Math.max(hMax,heights[cy*nx+cx]);}
+    const hgt=hn?0.55*hMax+0.45*(hs/hn):hs;
+    const topZ=opts.baseMM+hgt*opts.depthMM;
+    const z=top?topZ:opts.baseMM*0.35+hgt*opts.depthMM*0.16; // gentle underside, not inflated
     pos.push(gx*cellMM,(ny-gy)*cellMM,z);
     const f=top?1:0.55;
     col.push(cr/hn*f,cg/hn*f,cb/hn*f);
@@ -1129,6 +1149,13 @@ function inpaintSkin(rgba, mask, w, h) {
 function refineMask(mask, rgba, w, h, opts) {
   opts = opts || {};
   const skin = opts.skin || strictSkinMask(rgba, w, h);
+  // v1.5.0 void guarantee: refinement may adjust the edge band only.
+  // Pixels well outside the original mask (clamp void, background)
+  // can never be regrown — server refine filled Ahmed's holder void.
+  const inv0 = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) inv0[p] = mask[p] ? 0 : 1;
+  const distOut = distanceTransform(inv0, w, h);
+  const bandPx = Math.max(3, Math.round(Math.min(w, h) * 0.008));
   // v1.2.1: detached ceiling/background block out FIRST, before any
   // closing can bridge it to the piece
   mask = dropDetachedComponents(mask, w, h, opts.points);
@@ -1227,6 +1254,7 @@ function refineMask(mask, rgba, w, h, opts) {
   m = removeFingers(m, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
   // v1.2.1 final guarantee: no detached background block survives either
   m = dropDetachedComponents(m, w, h, opts.points);
+  for (let p = 0; p < w * h; p++) if (distOut[p] > bandPx) m[p] = 0;
   return m;
 }
 /* Auto multi-part prompts: salient minus skin minus hand, distance peaks
