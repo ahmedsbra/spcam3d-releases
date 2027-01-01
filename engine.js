@@ -1154,6 +1154,95 @@ function stripBackgroundSwallow(mask, rgba, w, h, points) {
 }
 
 
+
+/* ---------- v2.7.0: backgrounds are ignored entirely ----------
+   Ahmed v2.6.0: mask held the fork AND a large background block above
+   it (honest warning, still wrong). A background component connected
+   to the image edge must never stay in the mask, however large, and
+   separation retries automatically until only the piece remains.
+   Broad smooth edge-connected background is removed by its wide core
+   (distance transform), stopping at narrow necks so fork tines and
+   fine detail survive; then any residual triggers extraction of the
+   real object from the background model. No ✅ while background > 0. */
+function backgroundCandidate(mask,rgba,w,h,points){
+  const bg=borderColourModel(rgba,w,h);
+  const cand=new Uint8Array(w*h),bgDist=new Float32Array(w*h),grad=new Float32Array(w*h);
+  const lumAt=p=>{const i=p*4;return .299*rgba[i]+.587*rgba[i+1]+.114*rgba[i+2];};
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!mask[p])continue;
+    const i=p*4,r=rgba[i],g=rgba[i+1],b=rgba[i+2];
+    const mx=Math.max(r,g,b),mn=Math.min(r,g,b),sat=mx?(mx-mn)/mx:0,lum=lumAt(p);
+    const d=Math.hypot(r-bg.r,g-bg.g,b-bg.b);bgDist[p]=d;
+    let gr=0;if(x+1<w)gr=Math.max(gr,Math.abs(lum-lumAt(p+1)));
+    if(y+1<h)gr=Math.max(gr,Math.abs(lum-lumAt(p+w)));
+    if(x>0)gr=Math.max(gr,Math.abs(lum-lumAt(p-1)));
+    if(y>0)gr=Math.max(gr,Math.abs(lum-lumAt(p-w)));
+    grad[p]=gr;
+    if(lum<62||sat>0.40)continue; // dark metal / saturated piece colour
+    if(gr>46)continue; // fine detail edge (tine edge, handle engraving)
+    if(d<56||(lum>166&&sat<0.24&&d<92)||(lum>196&&sat<0.16))cand[p]=1;
+  }
+  const rr=Math.max(5,Math.min(w,h)*0.035);
+  for(const pt of points||[]){const px=pt.x*w,py=pt.y*h;
+    for(let y=Math.max(0,Math.floor(py-rr));y<=Math.min(h-1,py+rr);y++)
+      for(let x=Math.max(0,Math.floor(px-rr));x<=Math.min(w-1,px+rr);x++)
+        if(Math.hypot(x-px,y-py)<rr)cand[y*w+x]=0;}
+  return{cand,bgDist,grad,bg};
+}
+function backgroundResidualInfo(mask,rgba,w,h,points){
+  if(!mask||!rgba)return{frac:0,px:0};
+  const area=mask.reduce((a,v)=>a+v,0);if(!area)return{frac:0,px:0};
+  const{cand}=backgroundCandidate(mask,rgba,w,h,points);
+  const{label,comps}=components(cand,w,h);let px=0;
+  for(const c of comps){
+    const touches=c.minX<=1||c.minY<=1||c.maxX>=w-2||c.maxY>=h-2;
+    if(touches&&c.size>Math.max(24,0.004*w*h))px+=c.size;
+  }
+  const swallow=backgroundSwallowInfo(mask,rgba,w,h,points).frac;
+  return{frac:Math.max(px/area,swallow),px,swallowFrac:swallow};
+}
+function purgeBackground(mask,rgba,w,h,points){
+  if(!mask||!rgba)return mask;
+  let m=Uint8Array.from(mask);
+  for(let iter=0;iter<5;iter++){
+    const{cand,bgDist,grad}=backgroundCandidate(m,rgba,w,h,points);
+    const{label,comps}=components(cand,w,h);
+    const dist=distanceTransform(cand,w,h);
+    const wideT=Math.max(5,Math.min(w,h)*0.022);
+    const drop=new Uint8Array(w*h);let dropped=0;
+    for(const c of comps){
+      const touches=c.minX<=1||c.minY<=1||c.maxX>=w-2||c.maxY>=h-2;
+      if(!touches||c.size<=Math.max(24,0.004*w*h))continue;
+      let maxD=0;for(let y=c.minY;y<=c.maxY;y++)for(let x=c.minX;x<=c.maxX;x++){
+        const p=y*w+x;if(label[p]===c.id&&dist[p]>maxD)maxD=dist[p];}
+      if(maxD<wideT)continue; // narrow structure (tine) — detail, keep
+      for(let y=c.minY;y<=c.maxY;y++)for(let x=c.minX;x<=c.maxX;x++){
+        const p=y*w+x;if(label[p]!==c.id)continue;
+        // remove the broad body and its smooth fringe; stop at narrow
+        // necks / detail so tines connected to the background survive
+        if(dist[p]>=2||(bgDist[p]<44&&grad[p]<22)){drop[p]=1;dropped++;}
+      }
+    }
+    if(!dropped)break;
+    for(let p=0;p<w*h;p++)if(drop[p])m[p]=0;
+    m=dropDetachedComponents(m,w,h,points);
+  }
+  // still background left: re-separate — extract the real object from
+  // the background model and keep it if it plainly beats the mask
+  const res=backgroundResidualInfo(m,rgba,w,h,points);
+  if(res.frac>0.01){
+    const cand=extractObjectFromBackground(rgba,w,h);
+    if(cand){
+      const candRes=backgroundResidualInfo(cand,rgba,w,h,points);
+      const cov=cand.reduce((a,v)=>a+v,0)/(w*h);
+      const dil=dilate(cand,w,h,Math.max(2,Math.round(Math.min(w,h)/70)));
+      const contains=(points||[]).length?(points||[]).reduce((s2,pt)=>
+        s2+(dil[Math.min(h-1,Math.floor(pt.y*h))*w+Math.min(w-1,Math.floor(pt.x*w))]?1:0),0)/points.length:1;
+      if(cov>0.012&&cov<0.45&&contains>=0.5&&candRes.frac<res.frac)m=cand;
+    }
+  }
+  return m;
+}
+
 /* ---------- v2.3.0: table plane around a slim vertical transparent piece ----------
    Ahmed's lighter video: the mask swallowed the tabletop and a yellow
    object as wide horizontal wings around a slim red transparent lighter,
@@ -1474,7 +1563,9 @@ function maskQuality(mask, rgba, w, h, opts) {
   }
   // v1.8.0: large connected white/background area inside mask = refused
   const bgSwallowFrac = backgroundSwallowInfo(mask, rgba, w, h, pts).frac;
-  if (bgSwallowFrac > 0.08) reasons.push('bg-swallow');
+  if (bgSwallowFrac > 0.015) reasons.push('bg-swallow'); // v2.7.0 background zero or no ✅
+  const bgResidualFrac = backgroundResidualInfo(mask, rgba, w, h, pts).frac;
+  if (bgResidualFrac > 0.01) reasons.push('background-left');
   // v2.3.0: wide table plane around a slim vertical piece = refused
   const tableFrac = tablePlaneInfo(mask, rgba, w, h, pts).frac;
   if (tableFrac > 0.10) reasons.push('table-plane');
@@ -1484,11 +1575,11 @@ function maskQuality(mask, rgba, w, h, opts) {
   let score = 1 - Math.abs(Math.log(Math.max(st.cov, 1e-4) / 0.16)) * 0.35
     - 2.2 * handFrac - 1.1 * skinFrac + 0.35 * contains
     + 0.25 * st.largestFrac + 0.2 * Math.min(st.solidity * 2, 1)
-    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 2.0 * bgSwallowFrac - 2.2 * tableFrac - (polarity.suspect ? 3.0 : 0) - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
+    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 3.0 * bgSwallowFrac - 3.0 * bgResidualFrac - 2.2 * tableFrac - (polarity.suspect ? 3.0 : 0) - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
   if (opts.iou != null) score += 0.5 * opts.iou;
   return { ok: reasons.length === 0, reasons, score, cov: st.cov, skinFrac,
     handFrac, contains, solidity: st.solidity, comps: st.comps, polarity,
-    largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac, tableFrac };
+    largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac, bgResidualFrac, tableFrac };
 }
 /* ---------- v1.1.1: fingers/skin never inside the piece ----------
    Ahmed saw finger parts inside the lighter/tool masks. Skin is now
@@ -1691,7 +1782,7 @@ function refineMask(mask, rgba, w, h, opts) {
     // extracted object is already morph-cleaned; heavy opening/tendril
     // reconstruction would erode fork tines — light clean only
     let m2 = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin: opts.skin || strictSkinMask(rgba, w, h), points: opts.points });
-    return fillSmallHoles(m2, w, h);
+    return purgeBackground(fillSmallHoles(m2, w, h), rgba, w, h, opts.points); // v2.7.0
   }
   const skin = opts.skin || strictSkinMask(rgba, w, h);
   // v1.5.0 void guarantee: refinement may adjust the edge band only.
@@ -1704,7 +1795,7 @@ function refineMask(mask, rgba, w, h, opts) {
   // v1.2.1: detached ceiling/background block out FIRST, before any
   // closing can bridge it to the piece
   mask = dropDetachedComponents(mask, w, h, opts.points);
-  mask = stripBackgroundSwallow(mask, rgba, w, h, opts.points); // v1.8.0 connected white bg
+  mask = purgeBackground(mask, rgba, w, h, opts.points); // v2.7.0 ignore backgrounds entirely
   mask = stripTablePlane(mask, rgba, w, h, opts.points); // v2.3.0 table wings round slim piece
   // v1.1.1: fingers/skin out first, always (dilated hand + dilated skin)
   let m = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
@@ -1801,7 +1892,7 @@ function refineMask(mask, rgba, w, h, opts) {
   m = removeFingers(m, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
   // v1.2.1 final guarantee: no detached background block survives either
   m = dropDetachedComponents(m, w, h, opts.points);
-  m = stripBackgroundSwallow(m, rgba, w, h, opts.points); // v1.8.0 final guarantee
+  m = purgeBackground(m, rgba, w, h, opts.points); // v2.7.0 final: background zero
   for (let p = 0; p < w * h; p++) if (distOut[p] > bandPx) m[p] = 0;
   m = stripTablePlane(m, rgba, w, h, opts.points); // v2.3.0 final: no table plane, transparent body complete
   return m;
@@ -2396,7 +2487,7 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
