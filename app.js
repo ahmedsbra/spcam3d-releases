@@ -32,7 +32,7 @@ let handMask = null, handLandmarks = null, segQuality = null, pieceWhite = false
 /* v2.1.0 assembly preview/history: snapshots of mask+points+angles+
    settings so السابق/التالي and تراجع عن التجسيم never lose photos. */
 let previewMode = false, finalApproved = false;
-let quickMode = false; // v2.4.0 ⚡ صوّر واطبع one-tap
+let quickMode = false; // v2.5.0 ⚡ صوّر واطبع one-tap
 let asmHistory = [], asmIndex = -1;
 function asmSnapshot(label) {
   if (!img || !mask) return null;
@@ -213,10 +213,10 @@ async function checkResume() {
       const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
       if (p) {
         await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
-        toast('حُدّث البرنامج إلى v2.4.0 ✅ واستُرجع مشروعك كما كان');
+        toast('حُدّث البرنامج إلى v2.5.0 ✅ واستُرجع مشروعك كما كان');
         return;
       }
-      toast('حُدّث البرنامج إلى v2.4.0 ✅');
+      toast('حُدّث البرنامج إلى v2.5.0 ✅');
     }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
@@ -852,6 +852,23 @@ function drawSeg() {
     ctx.strokeStyle = tool === 'drag-remove' ? '#ff2e63' : '#7CFC9B';
     ctx.lineWidth = Math.max(3, img.w * 0.008); ctx.setLineDash([10, 7]); ctx.stroke(); ctx.setLineDash([]);
   }
+  // v2.5.0 target focus: understand first, focus box/axis/boundary points
+  let understanding=null;
+  try{understanding=E.understandObject(img.rgba,mask,img.w,img.h);}catch(e){}
+  window.__understanding=understanding;
+  if(understanding&&understanding.focus&&count>200){
+    const f=understanding.focus,b=f.bbox;
+    ctx.strokeStyle='#FFD60A';ctx.lineWidth=Math.max(2,img.w*0.006);ctx.setLineDash([12,8]);
+    ctx.strokeRect(b.x,b.y,b.w,b.h);ctx.setLineDash([]);
+    ctx.strokeStyle='rgba(255,214,10,.85)';ctx.lineWidth=Math.max(1.5,img.w*0.004);
+    ctx.beginPath();
+    ctx.moveTo(f.center.x*img.w-f.axis.x*f.lengthPx/2,f.center.y*img.h-f.axis.y*f.lengthPx/2);
+    ctx.lineTo(f.center.x*img.w+f.axis.x*f.lengthPx/2,f.center.y*img.h+f.axis.y*f.lengthPx/2);ctx.stroke();
+    ctx.fillStyle='#FFD60A';
+    for(const q of f.boundaryPoints){ctx.beginPath();ctx.arc(q.x*img.w,q.y*img.h,Math.max(3,img.w*0.009),0,7);ctx.fill();}
+    ctx.strokeStyle='#fff';ctx.lineWidth=2;
+    ctx.beginPath();ctx.arc(f.center.x*img.w,f.center.y*img.h,Math.max(7,img.w*0.018),0,7);ctx.stroke();
+  }
   // numbered positive points + hand landmarks
   posPoints.forEach((pt, i) => {
     const x = pt.x * img.w, y = pt.y * img.h;
@@ -870,7 +887,7 @@ function drawSeg() {
   $('seg-status').textContent = count <= 200
     ? 'لم أجد قطعة واضحة — المس أجزاء القطعة المقصودة في الصورة.'
     : q && q.ok
-      ? (img.golden ? '✂️ قصّ آيفون ذهبي ✅ الشفافية قناع الفصل مباشرة بلا إعادة فصل — حوّل إلى مجسّم، أو أضف قصّات زوايا أخرى.' : 'تم فصل القطعة عن اليد والخلفية ✅ (' + posPoints.length + ' جزء، ' + (lastSegMs / 1000).toFixed(1) + ' ث) المس جزءاً آخر لإضافته، أو نقطة مرقمة لإزالتها.')
+      ? ('🎯 فهمت الهدف: ' + (understanding?understanding.labelAr:'قطعة') + ' — حدّدته وركّزت عليه بنقاط حدوده (' + (understanding&&understanding.focus?understanding.focus.boundaryPoints.length:0) + ' نقطة) وقواعد شكله: ' + (understanding?understanding.rules.join('، '):'') + '. ' + (img.golden ? '✂️ قصّ ذهبي ✅ حوّل إلى مجسّم.' : 'تم الفصل ✅ (' + posPoints.length + ' جزء، ' + (lastSegMs / 1000).toFixed(1) + ' ث)'))
       : '⚠️ الفصل غير دقيق بعد' + (q && (q.reasons.includes('huge') || q.reasons.includes('bg-swallow')) ? ' (القناع ابتلع الخلفية — اضغط مطولاً على القطعة نفسها)' : '') + ' — المس القطعة نفسها فقط، أو احذف جزءاً زائداً. (' + (lastSegMs / 1000).toFixed(1) + ' ث)';
   drawPiece();
   autosave('seg');
@@ -1132,6 +1149,8 @@ function rebuild(preview) {
     `<div>الحجم<br><b>${(s.volumeMM3 / 1000).toFixed(1)} سم³</b></div>` +
     `<div>المثلثات<br><b>${s.triangles.toLocaleString('ar')}</b></div>` +
     `<div>صلاحية الطباعة<br><b>${s.watertight ? '✅ مغلق تماماً' : '⚠️ حواف مفتوحة ' + s.openEdges}</b></div>` +
+    (s.understanding?`<div>فهم القطعة<br><b>🎯 ${s.understanding.labelAr}</b></div>`:'') +
+    (s.qualityGate?`<div>بوابة الشكل<br><b>${s.qualityGate.ok?'✅ لا انتفاخ':'⚠️ '+s.qualityGate.reasons.join(', ')}</b></div>`:'') +
     `<div>تغطية الزوايا<br><b>${E.coverageReport([0, ...extraDepths.map(e => e.angleDeg || 0)]).percent}٪ — ${E.coverageReport([0, ...extraDepths.map(e => e.angleDeg || 0)]).hint}</b></div>`;
   viewer.setMesh(mesh);
   asmNavLabel();
@@ -1485,7 +1504,7 @@ $('btn-camera').onclick = async () => {
   if (await startCamera()) return;
   extraMode = false; $('file-cam').click();
 };
-/* v2.4.0 ⚡ صوّر واطبع: one tap -> camera -> auto segment -> full
+/* v2.5.0 ⚡ صوّر واطبع: one tap -> camera -> auto segment -> full
    touch mesh -> yellow Export. Intermediate screens only if the
    quality gate refuses the mask. */
 if ($('btn-quick')) $('btn-quick').onclick = async () => {
@@ -2024,7 +2043,7 @@ if ($('btn-server-pull')) $('btn-server-pull').onclick = pullServerProjects;
 if ($('btn-server-gen')) $('btn-server-gen').onclick = () => serverGenerate(false);
 if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) el.textContent='وضع الاسترجاع الآمن: لا نماذج ولا خادم — مشاريعك المحفوظة فقط.'; }
 
-/* ---------- v2.4.0: automatic update when a release is published ----------
+/* ---------- v2.5.0: automatic update when a release is published ----------
    Ahmed: «اجعل البرنامج يحدث عند نشر التحديث». The open PWA checks
    version.json (no-store) on open, every 2 minutes, and whenever the
    app returns to the foreground. A newer version reloads the app by
@@ -2033,7 +2052,7 @@ if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) e
    running, or a PC generation job is in flight. The project and the
    current screen are saved first and restored after the reload.
    Android keeps its native silent APK update, so file:// is skipped. */
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.5.0';
 let pendingUpdateVersion = '', updateApplying = false;
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
 function isNewerVersion(a, b) {

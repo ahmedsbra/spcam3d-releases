@@ -213,6 +213,134 @@ function blur(src, w, h, r) {
    (distance transform, plateau so narrow arms/pole stay solid),
    shading only nudges it, specular lift is gone, and the edge rolloff
    is gentle so walls and the clamp void stay crisp. */
+
+/* ===== v2.5.0 understand first + target focus + flat thin metal =====
+   Ahmed: «وافهم اولا ماذا تقوم بتجسيمه» + «قم بتحديد الهدف في الصوره
+   والتركيز عليه وتحدير نقاطه». A metal fork came out as an inflated
+   statue: the volumetric path forced depth >=40% of width and specular
+   shading sculpted bumps. Now the piece is understood first (fork:
+   tines/neck/ornate handle), the target is focused with boundary and
+   seed points, and flat thin reflective objects keep a small true
+   thickness with tines/gaps preserved. */
+function principalAxis(mask,w,h){
+  let n=0,sx=0,sy=0;for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){n++;sx+=x;sy+=y;}
+  if(!n)return null;const cx=sx/n,cy=sy/n;let sxx=0,syy=0,sxy=0;
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){const dx=x-cx,dy=y-cy;sxx+=dx*dx;syy+=dy*dy;sxy+=dx*dy;}
+  sxx/=n;syy/=n;sxy/=n;const tr=sxx+syy,det=Math.sqrt(Math.max(0,(sxx-syy)*(sxx-syy)/4+sxy*sxy));
+  const l1=tr/2+det,l2=Math.max(1e-6,tr/2-det);
+  let ax=sxy,ay=l1-sxx;if(Math.hypot(ax,ay)<1e-6){ax=1;ay=0;}
+  const al=Math.hypot(ax,ay);ax/=al;ay/=al;
+  return {cx,cy,ax,ay,px:-ay,py:ax,aspect:Math.sqrt(l1/l2),n};
+}
+function flatThinInfo(rgba,mask,w,h){
+  const bb=maskBBox(mask,w,h,0);if(!bb)return{flat:false};
+  const pa=principalAxis(mask,w,h);if(!pa)return{flat:false};
+  const dist=distanceTransform(mask,w,h);
+  let n=0,ds=0,dmax=0,refl=0,lowSat=0,satSum=0,lumSum=0,lum2=0;
+  for(let y=bb.y;y<bb.y+bb.h;y++)for(let x=bb.x;x<bb.x+bb.w;x++){const p=y*w+x;if(!mask[p])continue;n++;ds+=dist[p];dmax=Math.max(dmax,dist[p]);
+    if(rgba){const i=p*4,r=rgba[i],g=rgba[i+1],b=rgba[i+2],mx=Math.max(r,g,b),mn=Math.min(r,g,b),lum=.299*r+.587*g+.114*b;
+      satSum+=mx-mn;lumSum+=lum;lum2+=lum*lum;if(mx-mn<42)lowSat++;if(mx-mn<48&&(lum<78||lum>165))refl++;}}
+  const fill=n/Math.max(1,bb.w*bb.h),meanDist=n?ds/n:0;
+  const narrow=meanDist/Math.max(1,Math.min(bb.w,bb.h));
+  const reflFrac=n?refl/n:0,lowSatFrac=n?lowSat/n:0,sat=n?satSum/n:0;
+  const lumMean=n?lumSum/n:0,lumStd=n?Math.sqrt(Math.max(0,lum2/n-lumMean*lumMean)):0;
+  let score=0;
+  if(pa.aspect>=2.35)score+=2;else if(pa.aspect>=1.9)score+=1;
+  if(fill<=0.62)score+=2;else if(fill<=0.74)score+=1;
+  if(narrow<=0.17)score+=2;else if(narrow<=0.23)score+=1;
+  if(reflFrac>=0.34||lowSatFrac>=0.62)score+=2;else if(lowSatFrac>=0.45)score+=1;
+  if(sat<=58)score+=1;
+  const flat=score>=6&&pa.aspect>=1.9&&fill<=0.76;
+  return{flat,score,aspect:pa.aspect,fill,narrow,reflFrac,lowSatFrac,sat,lumStd,bbox:bb,axis:pa};
+}
+function flatDepthCapMM(widthMM){return Math.max(1.4,Math.min(4.5,widthMM*0.045));}
+function targetFocus(mask,w,h){
+  const bb=maskBBox(mask,w,h,0.04),pa=principalAxis(mask,w,h);
+  if(!bb||!pa)return null;
+  const dist=distanceTransform(mask,w,h);
+  let mnA=1e18,mxA=-1e18,mnP=1e18,mxP=-1e18;const boundary=[];
+  for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const p=y*w+x;if(!mask[p])continue;
+    const a=(x-pa.cx)*pa.ax+(y-pa.cy)*pa.ay,q=(x-pa.cx)*pa.px+(y-pa.cy)*pa.py;
+    mnA=Math.min(mnA,a);mxA=Math.max(mxA,a);mnP=Math.min(mnP,q);mxP=Math.max(mxP,q);
+    if(!mask[p-1]||!mask[p+1]||!mask[p-w]||!mask[p+w])boundary.push({x,y});}
+  // seed points: deepest pixel in each of 6 slices along main axis
+  const seeds=[];
+  for(let b=0;b<6;b++){let best=null,bd=-1;
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!mask[p])continue;
+      const a=((x-pa.cx)*pa.ax+(y-pa.cy)*pa.ay-mnA)/Math.max(1,mxA-mnA);
+      if(a>=b/6&&a<(b+1)/6&&dist[p]>bd){bd=dist[p];best={x:x/w,y:y/h};}}
+    if(best)seeds.push(best);}
+  // boundary keypoints by farthest-point sampling (tips/corners kept)
+  const keys=[];let pool=boundary.filter((_,i)=>i%Math.max(1,Math.floor(boundary.length/900))===0);
+  if(pool.length){keys.push(pool[0]);
+    while(keys.length<14&&pool.length){let best=null,bd=-1;
+      for(const q of pool){let md=1e18;for(const k of keys)md=Math.min(md,Math.hypot(q.x-k.x,q.y-k.y));
+        if(md>bd){bd=md;best=q;}}
+      if(!best||bd<4)break;keys.push(best);}}
+  return{bbox:bb,center:{x:pa.cx/w,y:pa.cy/h},axis:{x:pa.ax,y:pa.ay,aspect:pa.aspect},
+    lengthPx:mxA-mnA,widthPx:mxP-mnP,seeds,
+    boundaryPoints:keys.map(q=>({x:q.x/w,y:q.y/h})),
+    extremes:{aMin:mnA,aMax:mxA,pMin:mnP,pMax:mxP}};
+}
+function countEndRuns(mask,w,h,pa,atStart){
+  // count separated prongs near one end along principal axis
+  let mnA=1e18,mxA=-1e18;const pts=[];
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){
+    const a=(x-pa.cx)*pa.ax+(y-pa.cy)*pa.ay,q=(x-pa.cx)*pa.px+(y-pa.cy)*pa.py;
+    pts.push([a,q]);mnA=Math.min(mnA,a);mxA=Math.max(mxA,a);}
+  const span=Math.max(1,mxA-mnA);let best=0;
+  for(const f of[0.04,0.08,0.12,0.17,0.22]){
+    const target=atStart?mnA+span*f:mxA-span*f,band=span*0.018;
+    const qs=pts.filter(([a])=>Math.abs(a-target)<=band).map(([,q])=>q).sort((a,b)=>a-b);
+    if(!qs.length)continue;let runs=1;
+    for(let i=1;i<qs.length;i++)if(qs[i]-qs[i-1]>Math.max(3,span*0.012))runs++;
+    best=Math.max(best,runs);}
+  return best;
+}
+function understandObject(rgba,mask,w,h){
+  const info=flatThinInfo(rgba,mask,w,h),focus=targetFocus(mask,w,h);
+  if(!focus)return{kind:'unknown',labelAr:'قطعة غير مصنفة',parts:[],rules:[],confidence:0,flat:info,focus:null};
+  const pa=info.axis||principalAxis(mask,w,h);
+  const runsA=countEndRuns(mask,w,h,pa,true),runsB=countEndRuns(mask,w,h,pa,false);
+  const tines=Math.max(runsA,runsB);
+  // centre hole (gear bore / clamp void)
+  const bb=focus.bbox;let hole=0,seen=new Uint8Array(w*h),stack=[];
+  for(let x=bb.x;x<bb.x+bb.w;x++){stack.push(bb.y*w+x,(bb.y+bb.h-1)*w+x);}
+  for(let y=bb.y;y<bb.y+bb.h;y++){stack.push(y*w+bb.x,y*w+bb.x+bb.w-1);}
+  while(stack.length){const p=stack.pop();if(p<0||p>=w*h||seen[p]||mask[p])continue;seen[p]=1;
+    const x=p%w,y=(p/w)|0;if(x>0)stack.push(p-1);if(x<w-1)stack.push(p+1);if(y>0)stack.push(p-w);if(y<h-1)stack.push(p+w);}
+  for(let y=bb.y;y<bb.y+bb.h;y++)for(let x=bb.x;x<bb.x+bb.w;x++){const p=y*w+x;if(!mask[p]&&!seen[p])hole++;}
+  const holeFrac=hole/Math.max(1,bb.w*bb.h);
+  if(info.flat&&tines>=3&&tines<=6)return{kind:'fork',tines,confidence:0.9,
+    labelAr:'شوكة معدنية مسطحة — '+tines+' أسنان، رقبة، مقبض مزخرف',
+    parts:['الأسنان والفراغات بينها','الرقبة','المقبض المزخرف'],
+    rules:['سماكة رقيقة حقيقية بلا انتفاخ','الأسنان وفراغاتها محفوظة','المقبض مستقيم','اللمعان لا يرفع قمماً'],
+    flat:info,focus,holeFrac};
+  if(info.flat)return{kind:'flat-utensil',tines,confidence:0.78,
+    labelAr:'أداة معدنية مسطحة رقيقة عاكسة',parts:['الرأس','الرقبة','المقبض'],
+    rules:['سماكة رقيقة حقيقية بلا انتفاخ','الحواف والفراغات محفوظة','اللمعان لا يرفع قمماً'],
+    flat:info,focus,holeFrac};
+  if(pa.aspect<1.45&&holeFrac>0.015)return{kind:'gear-or-ring',tines,confidence:0.72,
+    labelAr:'ترس أو حلقة بثقب/فراغ مركزي',parts:['الأسنان أو الحافة','الثقب المركزي'],
+    rules:['الثقب المركزي يبقى مفتوحاً','الأسنان محفوظة'],flat:info,focus,holeFrac};
+  if(pa.aspect>=2.2)return{kind:'elongated-tool',tines,confidence:0.66,
+    labelAr:'أداة طويلة — رأس وجسم ومقبض',parts:['الرأس','الجسم','المقبض'],
+    rules:['المحور مستقيم','لا دمج للأجزاء'],flat:info,focus,holeFrac};
+  return{kind:'piece',tines,confidence:0.55,labelAr:'قطعة ذات حجم وفراغات',
+    parts:['الجسم','الفراغات الداخلية'],rules:['الفراغات تبقى مفتوحة','الظهر والجوانب مكتملة'],
+    flat:info,focus,holeFrac};
+}
+function meshQualityGate(stats,understanding){
+  const reasons=[];
+  if(understanding&&understanding.flat&&understanding.flat.flat){
+    const cap=flatDepthCapMM(Math.max(stats.sizeMM[0],stats.sizeMM[1]));
+    if(stats.sizeMM[2]>Math.max(5,cap*1.6))reasons.push('flat-inflated');
+    if(stats.sizeMM[2]/Math.max(1,Math.min(stats.sizeMM[0],stats.sizeMM[1]))>0.20)reasons.push('flat-too-thick');
+  }
+  if(!stats.watertight)reasons.push('open-edges');
+  return{ok:!reasons.length,reasons};
+}
+
 function estimateDepth(rgba, mask, w, h, detail) {
   const dist = distanceTransform(mask, w, h);
   let minX=w,minY=h,maxX=-1,maxY=-1;
@@ -227,12 +355,13 @@ function estimateDepth(rgba, mask, w, h, detail) {
   const lumB=blur(lum,w,h,2);
   const bw=maxX-minX+1,bh=maxY-minY+1,diag=Math.hypot(bw,bh);
   const ref=Math.max(5,diag*0.028); // dist where a part reaches full thickness
-  const shadeAmp=0.05+0.10*Math.min(1,Math.max(0,detail||0)); // detail nudges, never sculpts
+  const flatInfo=flatThinInfo(rgba,mask,w,h);
+  const shadeAmp=flatInfo.flat?0.012:0.05+0.10*Math.min(1,Math.max(0,detail||0)); // v2.5.0 reflective flat: shine never sculpts
   let depth=new Float32Array(w*h);
   for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!mask[p])continue;
-    const thick=0.52+0.48*(1-Math.exp(-dist[p]/ref));        // arm/pole plateau
+    const thick=flatInfo.flat?0.90:0.52+0.48*(1-Math.exp(-dist[p]/ref)); // flat plate: near-constant
     const shade=Math.min(1,Math.max(0,(lumB[p]-lo)/(hi-lo)));
-    const roll=0.74+0.26*Math.min(1,dist[p]/3);              // crisp wall, slight round
+    const roll=flatInfo.flat?0.94+0.06*Math.min(1,dist[p]/2):0.74+0.26*Math.min(1,dist[p]/3);
     const d=thick*(1-shadeAmp+2*shadeAmp*shade)*roll;
     depth[p]=Math.min(1,Math.max(0.34,d));
   }
@@ -261,8 +390,11 @@ function liftColor(r,g,b){
 function buildMesh(mask, depth, w, h, opts) {
   opts = Object.assign({ widthMM: 60, depthMM: 11, baseMM: 2, grid: 150, smooth: 0.35, rgba: null }, opts || {});
   // v1.5.0 anti-melt caps: depth proportional to width, smoothing capped
+  const understanding=opts.understanding||(opts.rgba?understandObject(opts.rgba,mask,w,h):null);
+  const isFlat=!!(understanding&&understanding.flat&&understanding.flat.flat);
   opts.depthMM=Math.min(opts.depthMM,Math.max(3,opts.widthMM*(opts.volumetric?0.55:0.20)));
-  opts.smooth=Math.min(0.45,Math.max(0,opts.smooth));
+  if(isFlat)opts.depthMM=Math.min(opts.depthMM,flatDepthCapMM(opts.widthMM)); // v2.5.0 fork never inflates
+  opts.smooth=Math.min(isFlat?0.18:0.45,Math.max(0,opts.smooth));
   let minX=w,minY=h,maxX=-1,maxY=-1;
   for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){
     if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;}
@@ -283,7 +415,7 @@ function buildMesh(mask, depth, w, h, opts) {
       if(opts.rgba){const i=p*4;cr+=opts.rgba[i];cg+=opts.rgba[i+1];cb+=opts.rgba[i+2];}
     }
     const c=gy*nx+gx;
-    active[c]=(n&&cov/n>=0.36)?1:0;               // thin arms survive, voids stay void
+    active[c]=(n&&cov/n>=(isFlat?0.28:0.36))?1:0; // flat tines survive, gaps stay gaps
     heights[c]=cov?ds/cov:0;
     if(opts.volumetric){ // per-cell true thickness + sculpted back height
       let bs=0,dm=0;
@@ -301,7 +433,7 @@ function buildMesh(mask, depth, w, h, opts) {
   }
   // v1.5.0: fill diagonal pinch points (checkerboard 2x2) so the shell
   // is truly watertight; fills at most a corner cell, void stays open.
-  for(let it=0;it<4;it++){let changed=false;
+  for(let it=0;it<(isFlat?0:4);it++){let changed=false; // no pinch-fill across fork gaps
     for(let gy=0;gy<ny-1;gy++)for(let gx=0;gx<nx-1;gx++){
       const a=gy*nx+gx,b=a+1,c2=a+nx,d2=c2+1;
       if(active[a]&&active[d2]&&!active[b]&&!active[c2]){active[b]=1;heights[b]=(heights[a]+heights[d2])/2;changed=true;}
@@ -390,6 +522,8 @@ function buildMesh(mask, depth, w, h, opts) {
   const stats=meshStats(positions,indices);
   let voidCells=0;for(let c=0;c<nx*ny;c++)if(!active[c])voidCells++;
   stats.voidRatio=voidCells/(nx*ny);
+  stats.flatThin=isFlat;stats.understanding=understanding?{kind:understanding.kind,labelAr:understanding.labelAr,parts:understanding.parts,rules:understanding.rules,tines:understanding.tines,confidence:understanding.confidence}:null;
+  stats.qualityGate=meshQualityGate(stats,understanding);
   return { positions, indices, colors, stats };
 }
 function meshStats(positions, indices) {
@@ -1905,6 +2039,7 @@ function sampleColor(v, u, vv) {
   const i = (y * v.w + x) * 4;
   return liftColor(v.rgba[i], v.rgba[i + 1], v.rgba[i + 2]);
 }
+function mask0Safe(v){return v.mask;}
 function buildVolumeMesh(viewsIn, opts) {
   opts = Object.assign({ widthMM: 60, depthMM: 16, grid: 96, smooth: 0.35, detail: 0.35 }, opts || {});
   const raw = (viewsIn || []).filter(v => v && v.mask);
@@ -1916,6 +2051,7 @@ function buildVolumeMesh(viewsIn, opts) {
     .sort((a, b) => Math.abs(angOf(a) - 180) - Math.abs(angOf(b) - 180))[0] || null;
   const sides = extras.filter(v => Math.abs(Math.abs(Math.sin(angOf(v) * Math.PI / 180)) - 1) < 0.5);
   const W = front.w, H = front.h;
+  const understanding=understandObject(front.rgba,front.mask,W,H);
   // parts seen only from other angles join the silhouette (touching only)
   let mask = front.mask, rgba = front.rgba;
   if (extras.length) {
@@ -1925,6 +2061,7 @@ function buildVolumeMesh(viewsIn, opts) {
       if (rgba) rgba = inpaintAddedColors(front.rgba, front.mask, mask, W, H);
     }
   }
+  if(understanding.flat&&understanding.flat.flat)mask=fillSmallHoles(mask,W,H); // reflective neck pinhole, tine gaps are large and stay
   let depth = estimateDepth(front.rgba || new Uint8ClampedArray(W * H * 4), mask, W, H, opts.detail);
   if (extras.length) {
     const ex = extras.map(v => ({
@@ -1945,14 +2082,16 @@ function buildVolumeMesh(viewsIn, opts) {
   const dist = distanceTransform(mask, W, H);
   const bb = maskBBox(mask, W, H, 0);
   const diag = bb ? Math.hypot(bb.w, bb.h) : Math.max(W, H);
+  const isFlat=!!(understanding.flat&&understanding.flat.flat);
   const rollRef = Math.max(4, diag * 0.045);
   for (let p = 0; p < W * H; p++) if (mask[p]) {
+    if(isFlat){depth[p]=0.90;continue;} // flat plate, no dome
     const roll = 0.30 + 0.70 * (1 - Math.exp(-dist[p] / rollRef));
     depth[p] = Math.min(1, Math.max(0.16, depth[p] * roll / 0.85));
   }
   // true thickness per row from side silhouettes (side width = depth)
   const heightMM = bb ? opts.widthMM * bb.h / Math.max(1, bb.w) : opts.widthMM;
-  const baseDepthMM = Math.max(opts.depthMM || 16, opts.widthMM * 0.34);
+  const baseDepthMM = isFlat?flatDepthCapMM(opts.widthMM):Math.max(opts.depthMM || 16, opts.widthMM * 0.34);
   const depthMap = new Float32Array(W * H).fill(baseDepthMM);
   if (sides.length && bb) {
     const rowMM = new Float32Array(H).fill(0), rowN = new Float32Array(H);
@@ -1978,7 +2117,7 @@ function buildVolumeMesh(viewsIn, opts) {
       }
     }
     for (let y = 0; y < H; y++) {
-      const t = Math.max(4, Math.min(opts.widthMM * 0.6, smoothRow[y]));
+      const t = isFlat?Math.min(flatDepthCapMM(opts.widthMM)*1.4,smoothRow[y]):Math.max(4, Math.min(opts.widthMM * 0.6, smoothRow[y]));
       const blended = baseDepthMM * 0.35 + t * 0.65;
       for (let x = 0; x < W; x++) depthMap[y * W + x] = blended;
     }
@@ -2016,9 +2155,9 @@ function buildVolumeMesh(viewsIn, opts) {
     }
   }
   const mesh = buildMesh(mask, depth, W, H, {
-    widthMM: opts.widthMM, depthMM: Math.max(baseDepthMM, opts.widthMM * 0.4),
-    baseMM: 0, grid: Math.round(opts.grid * 1.7), smooth: opts.smooth, rgba,
-    volumetric: true, depthMap, backDepth, backColorAt
+    widthMM: opts.widthMM, depthMM: isFlat?baseDepthMM:Math.max(baseDepthMM, opts.widthMM * 0.4),
+    baseMM: 0, grid: Math.round(opts.grid * (isFlat?2.1:1.7)), smooth: isFlat?Math.min(opts.smooth,0.18):opts.smooth, rgba,
+    volumetric: true, depthMap, backDepth, backColorAt, understanding
   });
   mesh.stats.volumetric = true;
   mesh.stats.views = raw.length;
@@ -2124,7 +2263,7 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { flatThinInfo, flatDepthCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
