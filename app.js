@@ -922,7 +922,8 @@ $('btn-build').onclick = async () => {
   // balanced phone mesh is the instant preview + offline fallback.
   rebuild(); viewer.reset();
   const h = await checkServer(false);
-  if (h) serverGenerate(true);
+  if (h && serverVersion >= '1.5.0') serverGenerate(true);
+  else if (h) toast('مجسّم الهاتف المتوازن معروض ✅ لتفعيل توليد كمبيوترك وافق على تحديث خادمه إلى v1.5.0');
   else toast('كمبيوترك غير متاح — مجسّم هاتف متوازن يحفظ الحواف، وسيولّد على الكمبيوتر عند عودته');
 };
 $('btn-back-seg').onclick = () => show('scr-seg');
