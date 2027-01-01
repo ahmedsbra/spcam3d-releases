@@ -1493,16 +1493,19 @@ function resizeMaskNearest(mask, w, h, tw, th) {
     out[y * tw + x] = mask[Math.min(h - 1, (y * h / th) | 0) * w + Math.min(w - 1, (x * w / tw) | 0)] ? 1 : 0;
   return out;
 }
+function maskCentroid(mask,w,h){let sx=0,sy=0,n=0;for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){sx+=x;sy+=y;n++;}return n?{x:sx/n,y:sy/n,n}:null;}
 function alignMaskTo(mask, w, h, mainMask, tw, th) {
-  // Align another view's silhouette onto the main view by bounding box
-  // (centre + height), so a pole/arm seen only from that angle lands in
-  // the right place instead of at raw image coordinates.
+  // v2.1.0 alignment: height scale + CENTROID registration (not bbox
+  // corner), so the same part photographed closer/farther/off-centre
+  // from each angle lands on itself instead of assembling shifted.
   const a = maskBBox(mask, w, h, 0), b = maskBBox(mainMask, tw, th, 0);
   const out = new Uint8Array(tw * th);
   if (!a || !b) return out;
+  const ca=maskCentroid(mask,w,h), cb=maskCentroid(mainMask,tw,th);
   const sc = b.h / Math.max(1, a.h);
   const aw = Math.max(1, Math.round(a.w * sc));
-  const ox = Math.round(b.x + b.w / 2 - aw / 2), oy = b.y;
+  const ox = Math.round((cb?cb.x:b.x+b.w/2) - (ca?(ca.x-a.x)*sc:aw/2));
+  const oy = Math.round((cb?cb.y:b.y+b.h/2) - (ca?(ca.y-a.y)*sc:b.h/2));
   for (let y = 0; y < b.h; y++) for (let x = 0; x < aw; x++) {
     const sx = a.x + Math.min(a.w - 1, (x / sc) | 0), sy = a.y + Math.min(a.h - 1, (y / sc) | 0);
     const tx = ox + x, ty = oy + y;
@@ -1532,6 +1535,9 @@ function fuseSilhouettes(mainMask, w, h, extras) {
   let added = 0;
   for (const e of extras || []) {
     if (!e || !e.mask) continue;
+    // v2.1.0: side/back silhouettes must NOT widen the front shape
+    // (that was the wrong assembly); they shape thickness/back only.
+    if (e.angleDeg != null) { const ad=((e.angleDeg%360)+360)%360; if (ad>65 && ad<295) continue; }
     const al = alignMaskTo(e.mask, e.w || w, e.h || h, mainMask, w, h);
     const near = dilate(out, w, h, 3);
     for (let p = 0; p < w * h; p++) if (al[p] && !out[p] && near[p] && exterior[p]) { out[p] = 1; added++; }
@@ -1725,10 +1731,7 @@ function buildVolumeMesh(viewsIn, opts) {
     for (let i = 0; i < ex.length; i++) {
       const v = extras[i];
       const d0 = estimateDepth(v.rgba || new Uint8ClampedArray(v.w * v.h * 4), v.mask, v.w, v.h, opts.detail);
-      const d = new Float32Array(W * H);
-      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++)
-        d[y * W + x] = d0[Math.min(v.h - 1, (y * v.h / H) | 0) * v.w + Math.min(v.w - 1, (x * v.w / W) | 0)];
-      ex[i].d = d;
+      ex[i].d = alignDepthTo(d0, v.mask, v.w, v.h, mask, W, H); // v2.1.0 centroid-aligned
     }
     depth = fuseOrbitDepths(depth, mask, W, H, ex);
   }
@@ -1819,7 +1822,104 @@ function buildVolumeMesh(viewsIn, opts) {
   return mesh;
 }
 
-const api = { buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+/* ===== v2.1.0 drag-select + aligned depth =====
+   Ahmed: drag across/around the piece parts to choose ALL of them at
+   once. Lasso (closed path) or thick stroke (open path): candidate
+   pixels inside that are not skin and whose colour is close to the
+   piece colours sampled inside the drag join as whole components. */
+function alignDepthTo(d, mask, w, h, mainMask, tw, th) {
+  const a = maskBBox(mask, w, h, 0), b = maskBBox(mainMask, tw, th, 0);
+  const out = new Float32Array(tw * th);
+  if (!a || !b) return out;
+  const ca = maskCentroid(mask, w, h), cb = maskCentroid(mainMask, tw, th);
+  const sc = b.h / Math.max(1, a.h);
+  const ox = (cb ? cb.x : b.x + b.w / 2) - (ca ? (ca.x - a.x) * sc : a.w * sc / 2);
+  const oy = (cb ? cb.y : b.y + b.h / 2) - (ca ? (ca.y - a.y) * sc : b.h / 2);
+  for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) {
+    const sx = Math.round(a.x + (x - ox) / sc), sy = Math.round(a.y + (y - oy) / sc);
+    if (sx >= 0 && sy >= 0 && sx < w && sy < h && mask[sy * w + sx]) out[y * tw + x] = d[sy * w + sx];
+  }
+  return out;
+}
+function dragSelect(rgba, mask, path, w, h, mode) {
+  const out = Uint8Array.from(mask);
+  if (!path || path.length < 2) return { mask: out, changed: 0 };
+  const closed = Math.hypot(path[0].x - path[path.length - 1].x, path[0].y - path[path.length - 1].y) < Math.max(18, w * 0.06) && path.length >= 4;
+  const inside = new Uint8Array(w * h);
+  if (closed) {
+    let mnx = w, mxx = 0, mny = h, mxy = 0;
+    for (const q of path) { mnx = Math.min(mnx, q.x); mxx = Math.max(mxx, q.x); mny = Math.min(mny, q.y); mxy = Math.max(mxy, q.y); }
+    for (let y = Math.max(0, mny | 0); y <= Math.min(h - 1, mxy | 0); y++)
+      for (let x = Math.max(0, mnx | 0); x <= Math.min(w - 1, mxx | 0); x++) {
+        let c = false;
+        for (let i = 0, j = path.length - 1; i < path.length; j = i++) {
+          const a = path[i], b = path[j];
+          if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) c = !c;
+        }
+        if (c) inside[y * w + x] = 1;
+      }
+  }
+  const stroke = new Uint8Array(w * h), R = Math.max(7, Math.round(w * 0.028));
+  for (let i = 0; i < path.length; i++) {
+    const a = path[i], b = path[Math.min(path.length - 1, i + 1)];
+    const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 3));
+    for (let s2 = 0; s2 <= steps; s2++) {
+      const cx = a.x + (b.x - a.x) * s2 / steps, cy = a.y + (b.y - a.y) * s2 / steps;
+      for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+        if (dx * dx + dy * dy > R * R) continue;
+        const x = Math.round(cx + dx), y = Math.round(cy + dy);
+        if (x >= 0 && y >= 0 && x < w && y < h) stroke[y * w + x] = 1;
+      }
+    }
+  }
+  const region = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) region[p] = (closed ? inside[p] : stroke[p]) ? 1 : 0;
+  let changed = 0;
+  if (mode === 'remove') {
+    const { label, comps } = components(mask, w, h);
+    const hit = new Set();
+    for (let p = 0; p < w * h; p++) if (region[p] && label[p] >= 0) hit.add(label[p]);
+    // whole touched components go, but a huge main component only
+    // loses the dragged area (never delete the whole piece by accident)
+    const total = mask.reduce((a, v) => a + v, 0);
+    for (let p = 0; p < w * h; p++) if (out[p]) {
+      const comp = comps.find(c => c.id === label[p]);
+      if ((hit.has(label[p]) && comp && comp.size < total * 0.55) || region[p]) { out[p] = 0; changed++; }
+    }
+    return { mask: out, changed };
+  }
+  const skin = skinMask(rgba, w, h);
+  // piece colours sampled from existing mask inside region, else path
+  const samples = [];
+  for (let p = 0; p < w * h && samples.length < 4000; p += 3)
+    if (region[p] && mask[p]) samples.push([rgba[p * 4], rgba[p * 4 + 1], rgba[p * 4 + 2]]);
+  if (samples.length < 20) for (const q of path) {
+    const x = Math.max(0, Math.min(w - 1, q.x | 0)), y = Math.max(0, Math.min(h - 1, q.y | 0)), p = y * w + x;
+    if (!skin[p]) samples.push([rgba[p * 4], rgba[p * 4 + 1], rgba[p * 4 + 2]]);
+  }
+  if (!samples.length) return { mask: out, changed: 0 };
+  const cand = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) {
+    if (!region[p] || skin[p]) continue;
+    if (mask[p]) { cand[p] = 1; continue; }
+    const r = rgba[p * 4], g = rgba[p * 4 + 1], b = rgba[p * 4 + 2];
+    let best = 1e18;
+    for (let i = 0; i < samples.length; i += Math.max(1, (samples.length / 120) | 0)) {
+      const d = (r - samples[i][0]) ** 2 + (g - samples[i][1]) ** 2 + (b - samples[i][2]) ** 2;
+      if (d < best) best = d;
+    }
+    const brightBg = Math.min(r, g, b) > 205 && Math.max(r, g, b) - Math.min(r, g, b) < 28;
+    if (best < 95 * 95 && !brightBg) cand[p] = 1;
+  }
+  const { label, comps } = components(cand, w, h);
+  const keep = new Set();
+  for (const c of comps) if (c.size >= Math.max(24, w * h * 0.0004)) keep.add(c.id);
+  for (let p = 0; p < w * h; p++) if (cand[p] && keep.has(label[p]) && !out[p]) { out[p] = 1; changed++; }
+  return { mask: out, changed };
+}
+
+
+const api = { dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
