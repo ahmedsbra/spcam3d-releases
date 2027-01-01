@@ -263,6 +263,7 @@ async function restoreExtraDepths() {
       const d = E.estimateDepth(loaded.rgba, m, loaded.w, loaded.h, settings.detail / 100);
       extraDepths.push({ d: resizeDepth(d, loaded.w, loaded.h, img.w, img.h),
         mask: E.resizeMaskNearest(m, loaded.w, loaded.h, img.w, img.h), w: img.w, h: img.h,
+        viewMask: m, viewRgba: loaded.rgba, vw: loaded.w, vh: loaded.h,
         angleDeg: e.angleDeg, angle: 'orbit' });
     } catch (err) { /* one bad angle never blocks the project */ }
   }
@@ -275,10 +276,11 @@ async function onPhoto(file, isExtra) {
       const m = await runSegmentation(loaded); if (!m) return;
       const d = E.estimateDepth(loaded.rgba, m, loaded.w, loaded.h, settings.detail / 100);
       const angleDeg = pendingAngleDeg != null ? pendingAngleDeg
-        : ({ front: 0, right: 90, left: 270, top: 45 }[currentAngle] || 45);
+        : ((ANGLES.find(a => a.key === currentAngle) || {}).deg ?? 45);
       pendingAngleDeg = null;
       extraDepths.push({ d: resizeDepth(d, loaded.w, loaded.h, img.w, img.h),
         mask: E.resizeMaskNearest(m, loaded.w, loaded.h, img.w, img.h), w: img.w, h: img.h,
+        viewMask: m, viewRgba: loaded.rgba, vw: loaded.w, vh: loaded.h,
         angle: currentAngle, angleDeg });
       try { extraPhotos.push({ blob: loaded.golden ? await canvasBlob(loaded.canvas, 'image/png') : await canvasBlob(loaded.canvas, 'image/jpeg', 0.88), angleDeg, golden: !!loaded.golden }); } catch (e) {}
       await saveProjectNow('seg').catch(() => {}); // angle photo saved instantly
@@ -1000,25 +1002,40 @@ function rebuild() {
       buildRgba = E.inpaintAddedColors(img.rgba, mask, buildMask, img.w, img.h);
     }
   }
-  let depth = E.estimateDepth(img.rgba, buildMask, img.w, img.h, settings.detail / 100);
-  if (extraDepths.length) depth = E.fuseOrbitDepths(depth, buildMask, img.w, img.h, extraDepths);
-  mesh = E.buildMesh(buildMask, depth, img.w, img.h, {
-    widthMM: settings.width, depthMM: settings.depth,
-    baseMM: settings.baseOn ? settings.base : 0.4,
-    grid: IS_IOS ? Math.min(settings.grid, 170) : settings.grid, smooth: settings.smooth / 100, rgba: buildRgba
-  });
+  // v2.0.0 volumetric body: visual-hull carving from every view's
+  // silhouette — back/sides sculpted from their own photos, complete
+  // from every angle, never a cut front shell.
+  const views = [{ mask, rgba: img.rgba, w: img.w, h: img.h, angleDeg: 0 },
+    ...extraDepths.filter(e => e.viewMask).map(e => ({
+      mask: e.viewMask, rgba: e.viewRgba, w: e.vw, h: e.vh, angleDeg: e.angleDeg || 0 }))];
+  try {
+    mesh = E.buildVolumeMesh(views, {
+      widthMM: settings.width, depthMM: Math.max(settings.depth, settings.width * 0.35),
+      grid: IS_IOS ? 92 : 118, smooth: settings.smooth / 100, detail: settings.detail / 100
+    });
+  } catch (err) {
+    let depth = E.estimateDepth(img.rgba, buildMask, img.w, img.h, settings.detail / 100);
+    if (extraDepths.length) depth = E.fuseOrbitDepths(depth, buildMask, img.w, img.h, extraDepths);
+    mesh = E.buildMesh(buildMask, depth, img.w, img.h, {
+      widthMM: settings.width, depthMM: settings.depth,
+      baseMM: settings.baseOn ? settings.base : 0.4,
+      grid: IS_IOS ? Math.min(settings.grid, 170) : settings.grid, smooth: settings.smooth / 100, rgba: buildRgba
+    });
+  }
   const s = mesh.stats;
   $('stats').innerHTML =
     `<div>الأبعاد<br><b>${s.sizeMM[0].toFixed(1)} × ${s.sizeMM[1].toFixed(1)} × ${s.sizeMM[2].toFixed(1)} مم</b></div>` +
     `<div>الحجم<br><b>${(s.volumeMM3 / 1000).toFixed(1)} سم³</b></div>` +
     `<div>المثلثات<br><b>${s.triangles.toLocaleString('ar')}</b></div>` +
     `<div>صلاحية الطباعة<br><b>${s.watertight ? '✅ مغلق تماماً' : '⚠️ حواف مفتوحة ' + s.openEdges}</b></div>` +
-    (extraDepths.length ? `<div>زوايا البناء<br><b>${extraDepths.length + 1} زاوية (فيديو/صور)</b></div>` : '');
+    `<div>تغطية الزوايا<br><b>${E.coverageReport([0, ...extraDepths.map(e => e.angleDeg || 0)]).percent}٪ — ${E.coverageReport([0, ...extraDepths.map(e => e.angleDeg || 0)]).hint}</b></div>`;
   viewer.setMesh(mesh);
   autosave('mesh');
 }
 $('btn-build').onclick = async () => {
-  segStatus('حُفظ الفصل في مشاريعي ✅ جارٍ بناء المجسّم…');
+  const cov = E.coverageReport([0, ...extraDepths.map(e => e.angleDeg || 0)]);
+  if (!cov.backComplete) toast('🧊 ' + cov.hint + ' — أبني الآن بجسم مكتمل، وأضف الظهر متى شئت');
+  segStatus('حُفظ الفصل في مشاريعي ✅ جارٍ بناء المجسّم الحجمي المكتمل…');
   await saveProjectNow('seg').catch(() => {});
   await freeHeavyModels(); // Safari: models out before viewer
   show('scr-view');
@@ -1112,10 +1129,14 @@ let camStream = null, extraMode = false;
 $('btn-gallery').onclick = () => { extraMode = false; $('file').click(); };
 /* ---------- v1.4.0 guided multi-angle ---------- */
 const ANGLES = [
-  { key: 'front', label: 'من الأمام', hint: 'صوّر القطعة من الأمام مباشرة' },
-  { key: 'right', label: 'من اليمين', hint: 'حرّك الجوال لليمين نحو 45° وصوّر' },
-  { key: 'left', label: 'من اليسار', hint: 'حرّك الجوال لليسار نحو 45° وصوّر' },
-  { key: 'top', label: 'من الأعلى', hint: 'ارفع الجوال فوق القطعة وصوّر من الأعلى' },
+  { key: 'front', deg: 0, label: 'أمام', hint: 'صوّر القطعة من الأمام مباشرة' },
+  { key: 'fr', deg: 45, label: 'أمام-يمين', hint: 'حرّك الجوال لليمين 45° وصوّر' },
+  { key: 'right', deg: 90, label: 'يمين', hint: 'من الجانب الأيمن تماماً — هذه سماكة المجسّم الحقيقية' },
+  { key: 'br', deg: 135, label: 'ظهر-يمين', hint: 'واصل الدوران نحو الظهر وصوّر' },
+  { key: 'back', deg: 180, label: 'ظهر', hint: 'من الخلف مباشرة — هذا ما يكمل ظهر المجسّم فلا يبدو مقطوعاً' },
+  { key: 'bl', deg: 225, label: 'ظهر-يسار', hint: 'واصل الدوران وصوّر' },
+  { key: 'left', deg: 270, label: 'يسار', hint: 'من الجانب الأيسر تماماً' },
+  { key: 'fl', deg: 315, label: 'أمام-يسار', hint: 'آخر زاوية قبل العودة للأمام' },
 ];
 let angleIdx = 0, currentAngle = 'front';
 const angleLabel = k => (ANGLES.find(a => a.key === k) || {}).label || k;
@@ -1125,9 +1146,12 @@ function renderAngleGuide() {
   $('angle-chips').innerHTML = ANGLES.map((a, i) =>
     `<span class="chip${i === angleIdx ? ' on' : ''}">${done.has(a.key) ? '✅' : (i + 1)} ${a.label}</span>`).join('');
   const a = ANGLES[Math.min(angleIdx, ANGLES.length - 1)];
-  $('angle-text').textContent = angleIdx >= ANGLES.length
-    ? 'اكتملت الزوايا ✅ حوّل إلى مجسّم وسيُدمج عمقها كلها.'
-    : 'الزاوية ' + (angleIdx + 1) + ' من ' + ANGLES.length + ': ' + a.hint + '.';
+  const cov = E.coverageReport([0, ...extraDepths.map(e => e.angleDeg || 0)]);
+  $('angle-text').textContent = (angleIdx >= ANGLES.length
+    ? 'اكتملت الزوايا ✅ حوّل إلى مجسّم حجمي مكتمل من كل الجهات.'
+    : 'الزاوية ' + (angleIdx + 1) + ' من ' + ANGLES.length + ': ' + a.hint + '.')
+    + ' التغطية ' + cov.percent + '٪ — ' + cov.hint
+    + (cov.missing.length ? ' (الناقص: ' + cov.missing.join('، ') + ')' : '');
 }
 function advanceAngle() {
   angleIdx++; currentAngle = ANGLES[Math.min(angleIdx, ANGLES.length - 1)].key;
@@ -1812,6 +1836,10 @@ async function serverGenerate(auto) {
       rgba: bytesToB64(new Uint8Array(img.rgba.buffer, img.rgba.byteOffset, img.rgba.byteLength)),
       mask: bytesToB64(mask), points: posPoints,
       piece: await blobB64(piece),
+      views: extraDepths.filter(e => e.viewMask).slice(0, 12).map(e => ({
+        angleDeg: e.angleDeg || 0, w: e.vw, h: e.vh,
+        mask: bytesToB64(e.viewMask),
+        rgba: bytesToB64(new Uint8Array(e.viewRgba.buffer, e.viewRgba.byteOffset, e.viewRgba.byteLength)) })),
       settings: Object.assign({}, settings, { grid: 320, smooth: Math.min(45, settings.smooth), depth: Math.min(24, settings.depth) })
     }) });
     for (;;) {

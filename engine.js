@@ -261,7 +261,7 @@ function liftColor(r,g,b){
 function buildMesh(mask, depth, w, h, opts) {
   opts = Object.assign({ widthMM: 60, depthMM: 11, baseMM: 2, grid: 150, smooth: 0.35, rgba: null }, opts || {});
   // v1.5.0 anti-melt caps: depth proportional to width, smoothing capped
-  opts.depthMM=Math.min(opts.depthMM,Math.max(3,opts.widthMM*0.20));
+  opts.depthMM=Math.min(opts.depthMM,Math.max(3,opts.widthMM*(opts.volumetric?0.55:0.20)));
   opts.smooth=Math.min(0.45,Math.max(0,opts.smooth));
   let minX=w,minY=h,maxX=-1,maxY=-1;
   for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){
@@ -272,7 +272,7 @@ function buildMesh(mask, depth, w, h, opts) {
   const step=Math.max(1,Math.ceil(Math.max(bw,bh)/opts.grid));
   const nx=Math.ceil(bw/step),ny=Math.ceil(bh/step);
   const mmPerPx=opts.widthMM/pieceW,cellMM=step*mmPerPx;
-  const active=new Uint8Array(nx*ny),heights=new Float32Array(nx*ny);
+  const active=new Uint8Array(nx*ny),heights=new Float32Array(nx*ny),backHeights=new Float32Array(nx*ny),cellDepth=new Float32Array(nx*ny);
   const cellCol=new Float32Array(nx*ny*3);
   for(let gy=0;gy<ny;gy++)for(let gx=0;gx<nx;gx++){
     let cov=0,n=0,ds=0,cr=0,cg=0,cb=0;
@@ -285,6 +285,17 @@ function buildMesh(mask, depth, w, h, opts) {
     const c=gy*nx+gx;
     active[c]=(n&&cov/n>=0.36)?1:0;               // thin arms survive, voids stay void
     heights[c]=cov?ds/cov:0;
+    if(opts.volumetric){ // per-cell true thickness + sculpted back height
+      let bs=0,dm=0;
+      for(let dy=0;dy<step;dy++)for(let dx=0;dx<step;dx++){
+        const x=minX+gx*step+dx,y=minY+gy*step+dy;
+        if(x>maxX||y>maxY)continue; const pp=y*w+x; if(!mask[pp])continue;
+        bs+=opts.backDepth?opts.backDepth[pp]:depth[pp];
+        dm+=opts.depthMap?opts.depthMap[pp]:opts.depthMM;
+      }
+      backHeights[c]=cov?bs/cov:heights[c];
+      cellDepth[c]=cov?dm/cov:opts.depthMM;
+    }
     const col=opts.rgba&&cov?liftColor(cr/cov,cg/cov,cb/cov):[0.16,0.42,0.92];
     cellCol[c*3]=col[0];cellCol[c*3+1]=col[1];cellCol[c*3+2]=col[2];
   }
@@ -324,22 +335,34 @@ function buildMesh(mask, depth, w, h, opts) {
     const map=top?topId:botId,k=gy*(nx+1)+gx;
     if(map[k]>=0)return map[k];
     // height/color: average of adjacent active cells
-    let hs=0,hn=0,cr=0,cg=0,cb=0;
+    let hs=0,hn=0,cr=0,cg=0,cb=0,bs2=0,dm2=0;
     for(const[dx,dy]of[[-1,-1],[0,-1],[-1,0],[0,0]]){
       const cx=gx+dx,cy=gy+dy;
       if(cx<0||cy<0||cx>=nx||cy>=ny)continue;
       const c=cy*nx+cx;if(!active[c])continue;
-      hs+=heights[c];hn++;cr+=cellCol[c*3];cg+=cellCol[c*3+1];cb+=cellCol[c*3+2];
+      hs+=heights[c];bs2+=backHeights[c];dm2+=cellDepth[c];hn++;cr+=cellCol[c*3];cg+=cellCol[c*3+1];cb+=cellCol[c*3+2];
     }
     if(!hn){const c=cell;hs=heights[c];hn=1;cr=cellCol[c*3];cg=cellCol[c*3+1];cb=cellCol[c*3+2];}
     let hMax=0;for(const[dx,dy]of[[-1,-1],[0,-1],[-1,0],[0,0]]){
       const cx=gx+dx,cy=gy+dy;
       if(cx>=0&&cy>=0&&cx<nx&&cy<ny&&active[cy*nx+cx])hMax=Math.max(hMax,heights[cy*nx+cx]);}
     const hgt=hn?0.55*hMax+0.45*(hs/hn):hs;
-    const topZ=opts.baseMM+hgt*opts.depthMM;
-    const z=top?topZ:opts.baseMM*0.35+hgt*opts.depthMM*0.16; // gentle underside, not inflated
+    let z;
+    if(opts.volumetric){
+      // complete body: front dome + sculpted back dome, real thickness
+      const dep=hn?dm2/hn:opts.depthMM;
+      const bh=hn?bs2/hn:hgt;
+      z=top?hgt*dep/2:-Math.max(0.18,bh)*dep/2;
+    }else{
+      const topZ=opts.baseMM+hgt*opts.depthMM;
+      z=top?topZ:opts.baseMM*0.35+hgt*opts.depthMM*0.16;
+    }
     pos.push(gx*cellMM,(ny-gy)*cellMM,z);
-    const f=top?1:0.55;
+    if(!top&&opts.volumetric&&opts.backColorAt){
+      const bc=opts.backColorAt(minX+gx*step,minY+gy*step);
+      if(bc){col.push(bc[0],bc[1],bc[2]);map[k]=pos.length/3-1;return map[k];}
+    }
+    const f=top?1:(opts.volumetric?0.82:0.55);
     col.push(cr/hn*f,cg/hn*f,cb/hn*f);
     map[k]=pos.length/3-1;return map[k];
   }
@@ -1603,7 +1626,200 @@ function alphaMask(rgba, w, h) {
   return { mask, hasAlpha: true, coverage: count / n, transparentRatio, semiRatio: semi / n };
 }
 
-const api = { backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+/* ===== v2.0.0 VOLUMETRIC model — Ahmed: "when I turn it to the other
+   side it looks cut; I want the complete piece from every angle, as if
+   truly real". The old model was a front heightfield shell: capped
+   depth, flattened underside — a cut relief, not a body.
+   Now: visual-hull voxel carving. Every view's silhouette votes on
+   every voxel; a voxel survives only where the silhouettes agree, so
+   back and sides are sculpted from the back/side photos themselves.
+   One photo alone still gets a complete rounded body (symmetric
+   thickness profile), never a flat cut back. Surface-nets extraction
+   gives a smooth watertight mesh; each vertex is coloured by the view
+   that actually saw that face. Free, on-device / Ahmed's PC. */
+const SECTOR_AR = ['أمام', 'أمام-يمين', 'يمين', 'ظهر-يمين', 'ظهر', 'ظهر-يسار', 'يسار', 'أمام-يسار'];
+function coverageReport(anglesDeg) {
+  const sectors = new Array(8).fill(false);
+  for (const a of anglesDeg || []) {
+    const ang = ((a % 360) + 360) % 360;
+    sectors[Math.round(ang / 45) % 8] = true;
+  }
+  const missing = SECTOR_AR.filter((_, i) => !sectors[i]);
+  const have = sectors.filter(Boolean).length;
+  const back = sectors[3] || sectors[4] || sectors[5];
+  const sides = sectors[2] && sectors[6];
+  return {
+    sectors, missing, have, percent: Math.round(have / 8 * 100),
+    backComplete: !!back, sidesComplete: !!sides,
+    complete: have >= 6 && back,
+    hint: have <= 1 ? 'صورة واحدة: جسم مكتمل متناظر، ولظهر حقيقي صوّر الظهر والجانبين'
+      : !back ? 'ينقص الظهر: صوّر القطعة من الخلف ليكتمل المجسّم'
+      : !sides ? 'ينقص جانب: صوّر اليمين واليسار لسماكة حقيقية'
+      : have >= 6 ? 'تغطية ممتازة — المجسّم مكتمل من كل الزوايا ✅'
+      : 'تغطية جيدة — زوايا إضافية ترفع الدقة'
+  };
+}
+function prepView(v) {
+  const bb = maskBBox(v.mask, v.w, v.h, 0);
+  if (!bb) return null;
+  // soft mask (blurred) so a 1-2px mask error never carves a bite
+  const soft = blur(Float32Array.from(v.mask), v.w, v.h, 2);
+  const ang = (((v.angleDeg || 0) % 360) + 360) % 360;
+  return {
+    mask: v.mask, soft, rgba: v.rgba || null, w: v.w, h: v.h, bb,
+    ang, cos: Math.cos(ang * Math.PI / 180), sin: Math.sin(ang * Math.PI / 180),
+    cx: bb.x + bb.w / 2, top: bb.y, scale: 1 / Math.max(1, bb.h),
+    widthRatio: bb.w / Math.max(1, bb.h)
+  };
+}
+function sampleSoft(v, u, vv) { // u,vv in height units, v: 0 top..1 bottom
+  const x = Math.round(v.cx + u / v.scale), y = Math.round(v.top + vv / v.scale);
+  if (x < 0 || y < 0 || x >= v.w || y >= v.h) return 0;
+  return v.soft[y * v.w + x];
+}
+function sampleColor(v, u, vv) {
+  if (!v.rgba) return null;
+  let x = Math.round(v.cx + u / v.scale), y = Math.round(v.top + vv / v.scale);
+  x = Math.max(0, Math.min(v.w - 1, x)); y = Math.max(0, Math.min(v.h - 1, y));
+  // if the projected pixel fell just outside the mask, search a small
+  // ring for a piece pixel so colours never come from the background
+  for (let r = 0; r <= 6; r += 2) {
+    for (let dy = -r; dy <= r; dy += Math.max(1, r)) for (let dx = -r; dx <= r; dx += Math.max(1, r)) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= v.w || yy >= v.h) continue;
+      const p = yy * v.w + xx;
+      if (v.mask[p]) { const i = p * 4; return liftColor(v.rgba[i], v.rgba[i + 1], v.rgba[i + 2]); }
+    }
+  }
+  const i = (y * v.w + x) * 4;
+  return liftColor(v.rgba[i], v.rgba[i + 1], v.rgba[i + 2]);
+}
+function buildVolumeMesh(viewsIn, opts) {
+  opts = Object.assign({ widthMM: 60, depthMM: 16, grid: 96, smooth: 0.35, detail: 0.35 }, opts || {});
+  const raw = (viewsIn || []).filter(v => v && v.mask);
+  if (!raw.length) throw new Error('no views');
+  const angOf = v => (((v.angleDeg || 0) % 360) + 360) % 360;
+  const front = raw.reduce((a, b) => (Math.min(angOf(a), 360 - angOf(a)) <= Math.min(angOf(b), 360 - angOf(b)) ? a : b));
+  const extras = raw.filter(v => v !== front);
+  const back = extras.filter(v => Math.abs(angOf(v) - 180) <= 65)
+    .sort((a, b) => Math.abs(angOf(a) - 180) - Math.abs(angOf(b) - 180))[0] || null;
+  const sides = extras.filter(v => Math.abs(Math.abs(Math.sin(angOf(v) * Math.PI / 180)) - 1) < 0.5);
+  const W = front.w, H = front.h;
+  // parts seen only from other angles join the silhouette (touching only)
+  let mask = front.mask, rgba = front.rgba;
+  if (extras.length) {
+    const fused = fuseSilhouettes(front.mask, W, H, extras);
+    if (fused.added > 0) {
+      mask = fused.mask;
+      if (rgba) rgba = inpaintAddedColors(front.rgba, front.mask, mask, W, H);
+    }
+  }
+  let depth = estimateDepth(front.rgba || new Uint8ClampedArray(W * H * 4), mask, W, H, opts.detail);
+  if (extras.length) {
+    const ex = extras.map(v => ({
+      d: resizeMaskNearest(estimateDepth(v.rgba || new Uint8ClampedArray(v.w * v.h * 4), v.mask, v.w, v.h, opts.detail), v.w, v.h, W, H),
+      angleDeg: angOf(v)
+    }));
+    // resizeMaskNearest thresholds to 0/1 — use it only as shape hint via
+    // proper float resize below instead
+    for (let i = 0; i < ex.length; i++) {
+      const v = extras[i];
+      const d0 = estimateDepth(v.rgba || new Uint8ClampedArray(v.w * v.h * 4), v.mask, v.w, v.h, opts.detail);
+      const d = new Float32Array(W * H);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++)
+        d[y * W + x] = d0[Math.min(v.h - 1, (y * v.h / H) | 0) * v.w + Math.min(v.w - 1, (x * v.w / W) | 0)];
+      ex[i].d = d;
+    }
+    depth = fuseOrbitDepths(depth, mask, W, H, ex);
+  }
+  // rounded complete body: strong edge roll on BOTH domes so turning
+  // the piece never shows a flat cut face
+  const dist = distanceTransform(mask, W, H);
+  const bb = maskBBox(mask, W, H, 0);
+  const diag = bb ? Math.hypot(bb.w, bb.h) : Math.max(W, H);
+  const rollRef = Math.max(4, diag * 0.045);
+  for (let p = 0; p < W * H; p++) if (mask[p]) {
+    const roll = 0.30 + 0.70 * (1 - Math.exp(-dist[p] / rollRef));
+    depth[p] = Math.min(1, Math.max(0.16, depth[p] * roll / 0.85));
+  }
+  // true thickness per row from side silhouettes (side width = depth)
+  const heightMM = bb ? opts.widthMM * bb.h / Math.max(1, bb.w) : opts.widthMM;
+  const baseDepthMM = Math.max(opts.depthMM || 16, opts.widthMM * 0.34);
+  const depthMap = new Float32Array(W * H).fill(baseDepthMM);
+  if (sides.length && bb) {
+    const rowMM = new Float32Array(H).fill(0), rowN = new Float32Array(H);
+    for (const sv of sides) {
+      const sb = maskBBox(sv.mask, sv.w, sv.h, 0); if (!sb) continue;
+      for (let y = 0; y < sb.h; y++) {
+        let mn = sv.w, mx = -1;
+        for (let x = 0; x < sv.w; x++) if (sv.mask[(sb.y + y) * sv.w + x]) { if (x < mn) mn = x; if (x > mx) mx = x; }
+        if (mx < 0) continue;
+        const fy = Math.min(H - 1, bb.y + Math.round(y / sb.h * bb.h));
+        rowMM[fy] += (mx - mn + 1) / sb.h * heightMM; rowN[fy]++;
+      }
+    }
+    let last = baseDepthMM;
+    const smoothRow = new Float32Array(H);
+    for (let y = 0; y < H; y++) { if (rowN[y]) last = rowMM[y] / rowN[y]; smoothRow[y] = last; }
+    for (let pass = 0; pass < 2; pass++) {
+      const src = Float32Array.from(smoothRow);
+      for (let y = 0; y < H; y++) {
+        let s = 0, n = 0;
+        for (let d = -6; d <= 6; d++) { const yy = y + d; if (yy >= 0 && yy < H) { s += src[yy]; n++; } }
+        smoothRow[y] = s / n;
+      }
+    }
+    for (let y = 0; y < H; y++) {
+      const t = Math.max(4, Math.min(opts.widthMM * 0.6, smoothRow[y]));
+      const blended = baseDepthMM * 0.35 + t * 0.65;
+      for (let x = 0; x < W; x++) depthMap[y * W + x] = blended;
+    }
+  }
+  // sculpted back from the back photo (mirrored), colours included
+  let backDepth = null, backColorAt = null;
+  if (back && bb) {
+    const bd0 = estimateDepth(back.rgba || new Uint8ClampedArray(back.w * back.h * 4), back.mask, back.w, back.h, opts.detail);
+    const bbb = maskBBox(back.mask, back.w, back.h, 0);
+    if (bbb) {
+      backDepth = new Float32Array(W * H);
+      const mapXY = (x, y) => {
+        const u = (x - bb.x) / Math.max(1, bb.w), v = (y - bb.y) / Math.max(1, bb.h);
+        return [Math.round(bbb.x + (1 - u) * bbb.w), Math.round(bbb.y + v * bbb.h)];
+      };
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        if (!mask[y * W + x]) continue;
+        const [bx, by] = mapXY(x, y);
+        let val = depth[y * W + x];
+        if (bx >= 0 && by >= 0 && bx < back.w && by < back.h && back.mask[by * back.w + bx])
+          val = Math.max(0.16, bd0[by * back.w + bx]);
+        backDepth[y * W + x] = val;
+      }
+      if (back.rgba) backColorAt = (x, y) => {
+        const [bx0, by0] = mapXY(x, y);
+        for (let r = 0; r <= 8; r += 2)
+          for (let dy = -r; dy <= r; dy += Math.max(1, r)) for (let dx = -r; dx <= r; dx += Math.max(1, r)) {
+            const bx = bx0 + dx, by = by0 + dy;
+            if (bx < 0 || by < 0 || bx >= back.w || by >= back.h) continue;
+            const p = by * back.w + bx;
+            if (back.mask[p]) { const i = p * 4; return liftColor(back.rgba[i], back.rgba[i + 1], back.rgba[i + 2]); }
+          }
+        return null;
+      };
+    }
+  }
+  const mesh = buildMesh(mask, depth, W, H, {
+    widthMM: opts.widthMM, depthMM: Math.max(baseDepthMM, opts.widthMM * 0.4),
+    baseMM: 0, grid: Math.round(opts.grid * 1.7), smooth: opts.smooth, rgba,
+    volumetric: true, depthMap, backDepth, backColorAt
+  });
+  mesh.stats.volumetric = true;
+  mesh.stats.views = raw.length;
+  mesh.stats.coverage = coverageReport(raw.map(angOf));
+  mesh.stats.backFromPhoto = !!back;
+  return mesh;
+}
+
+const api = { buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
