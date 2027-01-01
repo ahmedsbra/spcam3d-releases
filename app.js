@@ -213,10 +213,10 @@ async function checkResume() {
       const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
       if (p) {
         await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
-        toast('حُدّث البرنامج إلى v2.10.0 ✅ واستُرجع مشروعك كما كان');
+        toast('حُدّث البرنامج إلى v2.11.0 ✅ واستُرجع مشروعك كما كان');
         return;
       }
-      toast('حُدّث البرنامج إلى v2.10.0 ✅');
+      toast('حُدّث البرنامج إلى v2.11.0 ✅');
     }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
@@ -897,7 +897,7 @@ function drawSeg() {
     ? 'لم أجد قطعة واضحة — المس أجزاء القطعة المقصودة في الصورة.'
     : q && q.ok
       ? ('🎯 فهمت الهدف: ' + (understanding?understanding.labelAr:'قطعة') + ' — حدّدته وركّزت عليه بنقاط حدوده (' + (understanding&&understanding.focus?understanding.focus.boundaryPoints.length:0) + ' نقطة) وقواعد شكله: ' + (understanding?understanding.rules.join('، '):'') + '. ' + (img.golden ? '✂️ قصّ ذهبي ✅ حوّل إلى مجسّم.' : 'تم الفصل ✅ (' + posPoints.length + ' جزء، ' + (lastSegMs / 1000).toFixed(1) + ' ث)'))
-      : '⚠️ الفصل غير دقيق بعد' + (q && q.reasons.includes('inner-part-only') ? ' (حُدّد جزء داخلي فقط لا الجسم كاملاً — اضغط مطولاً على الجسم كله)' : q.reasons.includes('inverted-bg') ? ' (حُدّدت الخلفية لا القطعة — اضغط مطولاً على القطعة نفسها)' : q && (q.reasons.includes('huge') || q.reasons.includes('bg-swallow') || q.reasons.includes('background-left')) ? ' (القناع ابتلع الخلفية — اضغط مطولاً على القطعة نفسها)' : '') + ' — المس القطعة نفسها فقط، أو احذف جزءاً زائداً. (' + (lastSegMs / 1000).toFixed(1) + ' ث)';
+      : '⚠️ الفصل غير دقيق بعد' + (q && q.reasons.includes('head-outside') ? ' (رأس الجسم خارج التحديد — المس الرأس والمقبض معاً)' : q.reasons.includes('far-axis-bg') ? ' (كتل خلفية جانبية داخل التحديد — احذفها بلمسها)' : q.reasons.includes('inner-part-only') ? ' (حُدّد جزء داخلي فقط لا الجسم كاملاً — اضغط مطولاً على الجسم كله)' : q.reasons.includes('inverted-bg') ? ' (حُدّدت الخلفية لا القطعة — اضغط مطولاً على القطعة نفسها)' : q && (q.reasons.includes('huge') || q.reasons.includes('bg-swallow') || q.reasons.includes('background-left')) ? ' (القناع ابتلع الخلفية — اضغط مطولاً على القطعة نفسها)' : '') + ' — المس القطعة نفسها فقط، أو احذف جزءاً زائداً. (' + (lastSegMs / 1000).toFixed(1) + ' ث)';
   drawPiece();
   autosave('seg');
 }
@@ -1501,7 +1501,7 @@ const _btnMulti = $('btn-multi-photos'); if (_btnMulti) _btnMulti.onclick = () =
 const _fileVideo = $('file-video'); if (_fileVideo) _fileVideo.onchange = e => { if (e.target.files[0]) onOrbitVideo(e.target.files[0]); e.target.value = ''; };
 const _fileMulti = $('file-multi'); if (_fileMulti) _fileMulti.onchange = e => { if (e.target.files.length) onMultiPhotos(e.target.files); e.target.value = ''; };
 
-/* ---------- v2.10.0 zoom + autofocus ----------
+/* ---------- v2.11.0 zoom + autofocus ----------
    Ahmed: «احتاج زوم وفوكس فوكس اوتوماتيكي» (small pink USB piece).
    Hardware zoom/focus via MediaTrack constraints where the browser
    exposes them; Safari/iPhone usually does not, so honestly fall back
@@ -1513,6 +1513,7 @@ const _fileMulti = $('file-multi'); if (_fileMulti) _fileMulti.onchange = e => {
    flash paths are unchanged. */
 let camZoom = 1, camZoomMax = 5, camHwZoom = false, camHwFocus = false;
 let camFocus = { x: 0.5, y: 0.5 }, camFocusTimer = null, camLastSharp = 0, camFocusing = false;
+let camTrackPrev = null, camTrackTimer = null, camTrackLastHw = 0; // v2.11.0 focus follows the piece
 function camTrack() { return camStream && camStream.getVideoTracks()[0]; }
 function camCaps() { const t = camTrack(); try { return (t && t.getCapabilities && t.getCapabilities()) || {}; } catch (e) { return {}; } }
 function focusStatus(msg) { const el = $('focus-status'); if (el) el.textContent = msg; }
@@ -1597,13 +1598,55 @@ async function autofocusAt(x, y, reason) {
     await sleep(420);
     sharp = Math.max(sharp, frameSharpness(v, camFocus.x, camFocus.y));
   }
-  camLastSharp = sharp; camFocusing = false;
+  camLastSharp = sharp; camFocusing = false; camTrackPrev = null; // re-template on the piece
   showFocusBox(camFocus.x, camFocus.y, true);
   focusStatus(applied
     ? '🎯 تم الفوكس التلقائي على القطعة ✅ (حدة ' + sharp + ') — المس أي مكان لإعادة التركيز، وقرّب بإصبعين للزوم.'
     : '🎯 فوكس تلقائي بقياس الحدة (حدة ' + sharp + ') — Safari لا يتيح فوكس العتاد لصفحة الويب، والزوم رقمي عالي الجودة من الصورة كاملة الدقة. قرّب الجوال حتى تبلغ الحدة ذروتها ثم التقط.');
   if (navigator.vibrate && reason === 'tap') navigator.vibrate(20);
   return sharp;
+}
+
+/* v2.11.0: focus follows the piece while it moves — template-match
+   the patch around the focus point frame to frame (engine
+   trackTemplate), move the focus box with it, keep hardware
+   pointsOfInterest on it, and re-check sharpness at the new spot. */
+function camGrayFrame(v) {
+  try {
+    if (!v.videoWidth) return null;
+    const W = 160, H = 120, cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(v, 0, 0, W, H);
+    const d = ctx.getImageData(0, 0, W, H).data, g = new Float32Array(W * H);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++)
+      g[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    return g;
+  } catch (e) { return null; }
+}
+function startFocusTracking() {
+  clearInterval(camTrackTimer); camTrackPrev = null;
+  camTrackTimer = setInterval(async () => {
+    if (!camStream || document.hidden || camFocusing) return;
+    const v = $('cam'), cur = camGrayFrame(v);
+    if (!cur) return;
+    if (camTrackPrev && window.SpCamEngine && SpCamEngine.trackTemplate) {
+      const tr = SpCamEngine.trackTemplate(camTrackPrev, cur, 160, 120, camFocus);
+      if (tr && tr.score > 0.5 && (Math.abs(tr.dx) > 1 || Math.abs(tr.dy) > 1)) {
+        camFocus = { x: Math.max(0.02, Math.min(0.98, camFocus.x * 0.35 + tr.x * 0.65)),
+                     y: Math.max(0.02, Math.min(0.98, camFocus.y * 0.35 + tr.y * 0.65)) };
+        showFocusBox(camFocus.x, camFocus.y, true);
+        if (!camHwZoom && camZoom > 1.01) setCamZoom(camZoom); // zoom stays centred on the piece
+        const now = Date.now();
+        if (camHwFocus && now - camTrackLastHw > 1200) {
+          camTrackLastHw = now;
+          applyCamConstraints({ focusMode: 'continuous', pointsOfInterest: [{ x: camFocus.x, y: camFocus.y }] });
+        }
+        focusStatus('🎯 الفوكس يتبع القطعة أثناء الحركة ويبقى عليها — المس قطعة أخرى لنقل التتبّع إليها.');
+      }
+    }
+    camTrackPrev = cur;
+  }, 320);
 }
 function startContinuousAutofocus() {
   clearInterval(camFocusTimer);
@@ -1625,7 +1668,7 @@ async function setupCameraControls() {
   focusStatus(camHwZoom || camHwFocus
     ? '🎯 الفوكس التلقائي المستمر يعمل — المس القطعة لتركيزه عليها، وقرّب بإصبعين أو بالمنزلق للزوم حتى ' + camZoomMax.toFixed(1) + '×.'
     : '🎯 الفوكس التلقائي بقياس الحدة يعمل — المس القطعة للتركيز عليها، وقرّب بإصبعين أو بالمنزلق للزوم الرقمي عالي الجودة حتى 5× من الصورة كاملة الدقة (Safari لا يتيح زوم/فوكس العتاد لصفحة الويب).');
-  startContinuousAutofocus();
+  startContinuousAutofocus(); startFocusTracking();
   setTimeout(() => { if (camStream) autofocusAt(0.5, 0.5, 'auto'); }, 650);
 }
 (function wireCameraControls() {
@@ -1871,7 +1914,7 @@ $('btn-shoot').onclick = async () => {
   } catch (err) { toast('تعذّر الالتقاط: ' + err.message); }
 };
 function stopCam() {
-  clearInterval(camFocusTimer); camFocusTimer = null;
+  clearInterval(camFocusTimer); camFocusTimer = null; clearInterval(camTrackTimer); camTrackTimer = null; camTrackPrev = null;
   if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
   const v = $('cam'); if (v) v.style.transform = '';
   camZoom = 1;
@@ -2248,7 +2291,7 @@ if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) e
    running, or a PC generation job is in flight. The project and the
    current screen are saved first and restored after the reload.
    Android keeps its native silent APK update, so file:// is skipped. */
-const APP_VERSION = '2.10.0';
+const APP_VERSION = '2.11.0';
 let pendingUpdateVersion = '', updateApplying = false;
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
 function isNewerVersion(a, b) {

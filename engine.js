@@ -1107,7 +1107,7 @@ function detachedInfo(mask, w, h, points) {
     const nearAnchor = anchor.some(a =>
       Math.hypot(c.cx - a.cx, c.cy - a.cy) < 0.20 * Math.hypot(w, h));
     const borderBlock = c.borderN > 0.01 * c.size || c.topN > 0 ||
-      c.minY < 0.04 * h || c.minX < 0.02 * w || c.maxX > 0.98 * w ||
+      c.minY < 0.04 * h || c.minX < 0.02 * w || c.maxX > 0.98 * w || c.maxY > 0.96 * h ||
       (c.minY < 0.10 * h && (c.maxX - c.minX) > 0.45 * w); // ceiling block inset from top
     // keep only a small interior fragment hugging the pointed piece
     if (!borderBlock && nearAnchor && c.size < 0.35 * Math.max(anchorArea, 1) &&
@@ -1697,6 +1697,155 @@ function completeWholeObject(mask,rgba,w,h,points){
   return m;
 }
 
+
+/* ---------- v2.11.0: whole object head-to-tail, far side blocks out ----------
+   Ahmed's v2.10.0 fork: head+tines lay OUTSIDE the dashed frame, the
+   mask held only the handle plus two detached background blocks at
+   the sides (bottom-touching, so old detached rules kept them), and
+   points 1+4 sat on the missing head. Now the points define the
+   object's axis: detached components far from that axis are dropped
+   however large, object evidence inside the axis corridor beyond the
+   mask (the head) is completed head-to-tail so every point lies
+   inside its target, and the gate refuses a mask that leaves the
+   head outside or carries far-axis blocks. */
+function pointsAxis(points,w,h){
+  if(!points||points.length<2)return null;
+  const pts=points.map(pt=>({x:pt.x*w,y:pt.y*h}));
+  let mx=0,my=0;for(const q of pts){mx+=q.x;my+=q.y;}mx/=pts.length;my/=pts.length;
+  let sxx=0,syy=0,sxy=0,maxD=0;
+  for(const q of pts){const dx=q.x-mx,dy=q.y-my;sxx+=dx*dx;syy+=dy*dy;sxy+=dx*dy;
+    for(const r of pts)maxD=Math.max(maxD,Math.hypot(q.x-r.x,q.y-r.y));}
+  if(maxD<0.16*Math.hypot(w,h))return null;
+  sxx/=pts.length;syy/=pts.length;sxy/=pts.length;
+  const tr=sxx+syy,det=Math.sqrt(Math.max(0,(sxx-syy)*(sxx-syy)/4+sxy*sxy)),l1=tr/2+det;
+  let ax=sxy,ay=l1-sxx;if(Math.hypot(ax,ay)<1e-6){ax=1;ay=0;}
+  const al=Math.hypot(ax,ay);ax/=al;ay/=al;
+  return{cx:mx,cy:my,ax,ay,px:-ay,py:ax,spread:maxD};
+}
+function axisCoords(axis,x,y){return[(x-axis.cx)*axis.ax+(y-axis.cy)*axis.ay,
+  (x-axis.cx)*axis.px+(y-axis.cy)*axis.py];}
+function farAxisInfo(mask,w,h,points){
+  const axis=pointsAxis(points,w,h),empty={frac:0,axis,drop:new Set(),label:null};
+  if(!mask||!axis)return empty;
+  const area=mask.reduce((a,v)=>a+v,0);if(!area)return empty;
+  const{label,comps}=components(mask,w,h);
+  const thr=Math.max(18,0.14*Math.min(w,h)),drop=new Set();let px=0;
+  for(const c of comps){
+    if(compHasPoint(label,c,w,h,points))continue;
+    const[,q]=axisCoords(axis,c.cx,c.cy);
+    // entirely far from the axis corridor (a wide head/tine component
+    // whose bbox reaches the corridor is piece, never a side block)
+    const qs=[[c.minX,c.minY],[c.maxX,c.minY],[c.minX,c.maxY],[c.maxX,c.maxY]]
+      .map(([x,y])=>axisCoords(axis,x,y)[1]);
+    const qLo=Math.min(...qs),qHi=Math.max(...qs);
+    if(Math.abs(q)>thr&&(qLo>thr||qHi<-thr)&&c.size>0.01*area){drop.add(c.id);px+=c.size;}
+  }
+  // never drop everything: a near-axis / pointed remainder must exist
+  if(px>=area)return empty;
+  return{frac:px/area,px,axis,drop,label,thr};
+}
+function dropFarAxisComponents(mask,w,h,points){
+  const info=farAxisInfo(mask,w,h,points);
+  if(!info.drop.size)return mask;
+  const out=Uint8Array.from(mask);
+  for(let p=0;p<w*h;p++)if(info.drop.has(info.label[p]))out[p]=0;
+  return out;
+}
+function headOutsideInfo(mask,w,h,points){
+  const empty={outside:0,frac:0,maxDist:0};
+  if(!mask||!points||!points.length)return empty;
+  const inv=new Uint8Array(w*h);for(let p=0;p<w*h;p++)inv[p]=mask[p]?0:1;
+  const dist=distanceTransform(inv,w,h);
+  const thr=Math.max(6,0.025*Math.min(w,h));let outside=0,maxDist=0;
+  for(const pt of points){
+    const x=Math.min(w-1,Math.max(0,Math.floor(pt.x*w))),y=Math.min(h-1,Math.max(0,Math.floor(pt.y*h)));
+    const d=mask[y*w+x]?0:dist[y*w+x];maxDist=Math.max(maxDist,d);
+    if(d>thr)outside++;
+  }
+  return{outside,frac:outside/points.length,maxDist,thr};
+}
+function completeAxisObject(mask,rgba,w,h,points){
+  if(!mask||!rgba||!points||points.length<2)return mask;
+  const axis=pointsAxis(points,w,h);if(!axis)return mask;
+  let m=dropFarAxisComponents(mask,w,h,points);
+  const head=headOutsideInfo(m,w,h,points);
+  if(!head.outside)return m;
+  const cand=extractObjectFromBackground(rgba,w,h);
+  if(!cand)return m;
+  const skin=strictSkinMask(rgba,w,h);
+  const corridor=Math.max(20,0.13*Math.min(w,h));
+  let mnA=1e18,mxA=-1e18;
+  for(const pt of points){const[a]=axisCoords(axis,pt.x*w,pt.y*h);mnA=Math.min(mnA,a);mxA=Math.max(mxA,a);}
+  const ext=0.07*Math.hypot(w,h);mnA-=ext;mxA+=ext;
+  const out=Uint8Array.from(m);let added=0;
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;
+    if(out[p]||!cand[p]||skin[p])continue;
+    const[a,q]=axisCoords(axis,x,y);
+    if(Math.abs(q)<=corridor&&a>=mnA&&a<=mxA){out[p]=1;added++;}
+  }
+  if(added<0.004*w*h)return m;
+  let done=morphIter(out,w,h,'close',Math.max(1,Math.round(Math.min(w,h)/300)));
+  done=fillSmallHoles(done,w,h);
+  done=dropFarAxisComponents(done,w,h,points);
+  // keep components carrying a point or touching the original piece;
+  // a shine-split head carrying its point survives, side blocks do not
+  const{label,comps}=components(done,w,h);
+  if(comps.length>1){
+    const dil=dilate(m,w,h,Math.max(2,Math.round(Math.min(w,h)/80)));
+    const touch=new Set();
+    for(let p=0;p<w*h;p++)if(dil[p]&&label[p]>=0)touch.add(label[p]);
+    const keep=new Set(comps.filter(c=>touch.has(c.id)||compHasPoint(label,c,w,h,points)).map(c=>c.id));
+    if(keep.size&&keep.size<comps.length){
+      const o2=new Uint8Array(w*h);
+      for(let p=0;p<w*h;p++)o2[p]=keep.has(label[p])?1:0;
+      done=o2;
+    }
+  }
+  // accept only if the head is plainly more inside than before
+  return headOutsideInfo(done,w,h,points).outside<head.outside?done:m;
+}
+/* v2.11.0 focus tracking: normalised template match of the patch
+   around the focus point in the previous small grey frame against a
+   search window in the current frame, so focus follows the moving
+   piece. Pure function (unit-tested on a moving patch). */
+function trackTemplate(prev,cur,w,h,point,opts){
+  opts=opts||{};
+  const tw=opts.tw||28,th=opts.th||28,search=opts.search||34;
+  const cx=Math.round(point.x*w),cy=Math.round(point.y*h);
+  const x0=cx-(tw>>1),y0=cy-(th>>1);
+  if(x0<0||y0<0||x0+tw>w||y0+th>h)return null;
+  let tm=0;for(let y=0;y<th;y++)for(let x=0;x<tw;x++)tm+=prev[(y0+y)*w+x0+x];
+  tm/=tw*th;let tv=0;
+  for(let y=0;y<th;y++)for(let x=0;x<tw;x++){const d=prev[(y0+y)*w+x0+x]-tm;tv+=d*d;}
+  if(tv<tw*th*9)return null; // flat patch: nothing to track honestly
+  let best=null,bs=-2;
+  for(let dy=-search;dy<=search;dy+=2)for(let dx=-search;dx<=search;dx+=2){
+    const nx=x0+dx,ny=y0+dy;
+    if(nx<0||ny<0||nx+tw>w||ny+th>h)continue;
+    let cm=0;for(let y=0;y<th;y+=2)for(let x=0;x<tw;x+=2)cm+=cur[(ny+y)*w+nx+x];
+    cm/=Math.ceil(tw/2)*Math.ceil(th/2);
+    let num=0,cv=0;
+    for(let y=0;y<th;y+=2)for(let x=0;x<tw;x+=2){
+      const a=prev[(y0+y)*w+x0+x]-tm,b=cur[(ny+y)*w+nx+x]-cm;num+=a*b;cv+=b*b;}
+    const score=num/Math.sqrt(Math.max(1,tv/4)*Math.max(1,cv));
+    if(score>bs){bs=score;best={dx,dy,score};}
+  }
+  if(!best||bs<0.45)return null;
+  // refine at full resolution around the coarse winner
+  let fx=best.dx,fy=best.dy;
+  for(let dy=best.dy-2;dy<=best.dy+2;dy++)for(let dx=best.dx-2;dx<=best.dx+2;dx++){
+    const nx=x0+dx,ny=y0+dy;
+    if(nx<0||ny<0||nx+tw>w||ny+th>h)continue;
+    let cm=0;for(let y=0;y<th;y++)for(let x=0;x<tw;x++)cm+=cur[(ny+y)*w+nx+x];
+    cm/=tw*th;let num=0,cv=0;
+    for(let y=0;y<th;y++)for(let x=0;x<tw;x++){
+      const a=prev[(y0+y)*w+x0+x]-tm,b=cur[(ny+y)*w+nx+x]-cm;num+=a*b;cv+=b*b;}
+    const score=num/Math.sqrt(Math.max(1,tv)*Math.max(1,cv));
+    if(score>bs){bs=score;fx=dx;fy=dy;}
+  }
+  return{x:(cx+fx)/w,y:(cy+fy)/h,dx:fx,dy:fy,score:Math.min(1,bs)};
+}
+
 /* Quality gate: a tiny dark fragment or a hand-filled blob must not pass. */
 function maskQuality(mask, rgba, w, h, opts) {
   opts = opts || {};
@@ -1743,14 +1892,19 @@ function maskQuality(mask, rgba, w, h, opts) {
   // v2.9.0: inner part only (pink tank without its clear shell) = never ✅
   const whole = wholeObjectInfo(mask, rgba, w, h, pts);
   if (whole.suspect) reasons.push('inner-part-only');
+  // v2.11.0: head outside the mask / far-axis side blocks = never ✅
+  const headOut = headOutsideInfo(mask, w, h, pts);
+  if (pts.length >= 2 && headOut.outside > 0) reasons.push('head-outside');
+  const farAxis = farAxisInfo(mask, w, h, pts);
+  if (farAxis.frac > 0.03) reasons.push('far-axis-bg');
   let score = 1 - Math.abs(Math.log(Math.max(st.cov, 1e-4) / 0.16)) * 0.35
     - 2.2 * handFrac - 1.1 * skinFrac + 0.35 * contains
     + 0.25 * st.largestFrac + 0.2 * Math.min(st.solidity * 2, 1)
-    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 3.0 * bgSwallowFrac - 3.0 * bgResidualFrac - 2.2 * tableFrac - (polarity.suspect ? 3.0 : 0) - (whole.suspect ? 3.0 : 0) - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
+    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 3.0 * bgSwallowFrac - 3.0 * bgResidualFrac - 2.2 * tableFrac - (polarity.suspect ? 3.0 : 0) - (whole.suspect ? 3.0 : 0) - 2.5 * headOut.frac - 2.5 * farAxis.frac - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
   if (opts.iou != null) score += 0.5 * opts.iou;
   return { ok: reasons.length === 0, reasons, score, cov: st.cov, skinFrac,
     handFrac, contains, solidity: st.solidity, comps: st.comps, polarity,
-    largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac, bgResidualFrac, tableFrac, whole };
+    largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac, bgResidualFrac, tableFrac, whole, headOut, farAxisFrac: farAxis.frac };
 }
 /* ---------- v1.1.1: fingers/skin never inside the piece ----------
    Ahmed saw finger parts inside the lighter/tool masks. Skin is now
@@ -1953,9 +2107,10 @@ function refineMask(mask, rgba, w, h, opts) {
     // extracted object is already morph-cleaned; heavy opening/tendril
     // reconstruction would erode fork tines — light clean only
     let m2 = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin: opts.skin || strictSkinMask(rgba, w, h), points: opts.points });
-    return purgeBackground(fillSmallHoles(m2, w, h), rgba, w, h, opts.points); // v2.7.0
+    return purgeBackground(fillSmallHoles(m2, w, h), rgba, w, h, opts.points); // v2.7.0 extracted object already clean
   }
   const skin = opts.skin || strictSkinMask(rgba, w, h);
+  mask = completeAxisObject(mask, rgba, w, h, opts.points); // v2.11.0 head-to-tail, side blocks out
   const _preWhole = mask;
   mask = completeWholeObject(mask, rgba, w, h, opts.points); // v2.9.0 whole object, not inner part
   if (mask !== _preWhole) { // completed shell/head/base: light clean only,
@@ -2074,6 +2229,7 @@ function refineMask(mask, rgba, w, h, opts) {
   m = purgeBackground(m, rgba, w, h, opts.points); // v2.7.0 final: background zero
   for (let p = 0; p < w * h; p++) if (distOut[p] > bandPx) m[p] = 0;
   m = stripTablePlane(m, rgba, w, h, opts.points); // v2.3.0 final: no table plane, transparent body complete
+  m = dropFarAxisComponents(m, w, h, opts.points); // v2.11.0 final: no far side blocks
   return m;
 }
 /* Auto multi-part prompts: salient minus skin minus hand, distance peaks
@@ -2666,7 +2822,7 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { wholeObjectInfo, completeWholeObject, purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, gearInfo, gearDepthCapMM, plateCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { pointsAxis, farAxisInfo, dropFarAxisComponents, headOutsideInfo, completeAxisObject, trackTemplate, wholeObjectInfo, completeWholeObject, purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, gearInfo, gearDepthCapMM, plateCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
