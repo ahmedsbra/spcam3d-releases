@@ -1,8 +1,8 @@
-/* SpCam3d v1.4.1 service worker — Safari-safe.
+/* SpCam3d v1.4.2 service worker — Safari-safe.
    Caches ONLY the small app shell. Models/WASM are never cached here:
    caching 26MB of models + ORT wasm blew iPhone Safari storage/memory
    and the page crashed repeatedly on open. Old caches are deleted. */
-const C = 'spcam3d-v1.4.1-shell';
+const C = 'spcam3d-v1.4.2-shell';
 const SHELL = ['./', 'index.html', 'app.js', 'engine.js', 'manifest.json', 'icon-192.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(C).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));

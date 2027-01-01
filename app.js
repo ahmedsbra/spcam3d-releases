@@ -27,7 +27,7 @@ function pushHistory() {
   if (!mask) return;
   segHistory.push({ mask: Uint8Array.from(mask), pos: posPoints.map(q => ({ ...q })),
     neg: negPoints.map(q => ({ ...q })) });
-  if (segHistory.length > (/iPhone|iPad/.test(navigator.userAgent) ? 8 : 25)) segHistory.shift();
+  if (segHistory.length > (/iPhone|iPad/.test(navigator.userAgent) ? 4 : 25)) segHistory.shift();
 }
 
 
@@ -146,7 +146,11 @@ async function checkResume() {
     const p = list[0], card = $('resume-card');
     if (!card) return;
     card.style.display = 'block';
-    $('resume-text').textContent = p.name + ' — آخر حفظ ' + new Date(p.updated).toLocaleString('ar');
+    const crashed = (() => { try { return !!localStorage.getItem('spcam3d-processing'); } catch (e) { return false; } })();
+    if (crashed) { try { localStorage.removeItem('spcam3d-processing'); } catch (e) {} }
+    $('resume-text').textContent = (crashed ? 'استُرجع مشروعك بعد إغلاق مفاجئ ✅ ' : '') +
+      p.name + ' — آخر حفظ ' + new Date(p.updated).toLocaleString('ar');
+    if (crashed) setTimeout(() => openProject(p, p.mask ? 'seg' : 'seg'), 350);
     $('btn-resume').onclick = () => openProject(p, p.stage === 'mesh' ? 'view' : 'seg');
   } catch (e) { console.warn('resume check', e); }
 }
@@ -163,7 +167,7 @@ async function freeHeavyModels() {
 
 async function loadImageSource(source) {
   const bmp = await createImageBitmap(source);
-  const maxDim = IS_IOS ? 384 : 640; // v1.2.0 Safari memory: smaller working image
+  const maxDim = IS_IOS ? 256 : 640; // v1.4.2 strict Safari memory budget
   const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
   const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
   const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
@@ -267,17 +271,44 @@ function cancelSegJob(msg) {
 function segCheck(job) {
   if (job && (job.cancelled || segJob !== job)) { const e = new Error('seg-cancelled'); e.cancelled = true; throw e; }
 }
+let serverSegmentAvailable = null;
+async function segmentOnServer(image, points, job) {
+  try {
+    if (serverSegmentAvailable === false) return null;
+    segStatus('جارٍ الفصل على كمبيوترك مجاناً (حتى لا ينهار الهاتف)…', 58);
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), 20000);
+    const r = await fetch(SERVER_URL + '/api/segment', {
+      method: 'POST', signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', 'X-Spcam-Token': serverToken },
+      body: JSON.stringify({ w: image.w, h: image.h, points,
+        rgba: bytesToB64(new Uint8Array(image.rgba.buffer, image.rgba.byteOffset, image.rgba.byteLength)) })
+    }).finally(() => clearTimeout(to));
+    if (!r.ok) { if (r.status === 404) serverSegmentAvailable = false; return null; }
+    const data = await r.json();
+    if (!data.mask) return null;
+    serverSegmentAvailable = true; serverOnline = true;
+    segCheck(job);
+    const bin = atob(data.mask);
+    const m = new Uint8Array(image.w * image.h);
+    for (let i = 0; i < m.length && i < bin.length; i++) m[i] = bin.charCodeAt(i) ? 1 : 0;
+    return m;
+  } catch (e) { if (e && e.cancelled) throw e; return null; }
+}
 async function runSegmentation(image) {
   const target = image || img;
   const prevMask = (!image && mask) ? Uint8Array.from(mask) : null;
   const job = beginSegJob();
+  try { localStorage.setItem('spcam3d-processing', currentProjectId || '1'); } catch (e) {}
   try {
     const result = await segmentImage(target, null, job);
     segCheck(job);
+    try { localStorage.removeItem('spcam3d-processing'); } catch (e) {}
     segJobEnd('اكتمل الفصل ✅');
     if (!image) { mask = result; drawSeg(); }
     return result;
   } catch (err) {
+    try { localStorage.removeItem('spcam3d-processing'); } catch (e) {}
     if (err && err.cancelled) {
       if (!image && prevMask) { mask = prevMask; drawSeg(); }
       else if (!image && !mask) { mask = new Uint8Array(img.w * img.h); drawSeg(); }
@@ -497,6 +528,23 @@ async function segmentImage(image, seed, job) {
   if (seed) { posPoints = [{ x: seed.x / image.w, y: seed.y / image.h }]; }
   const useNativeSam = window.SpCamNative && window.SpCamNative.segmentSAM;
   try {
+    // v1.4.2: PC first, before ANY heavy model touches the phone
+    if (!useNativeSam) {
+      const early = await segmentOnServer(image, posPoints, job);
+      if (early) {
+        if (!posPoints.length) {
+          const { comps } = E.components(early, image.w, image.h);
+          posPoints = comps.filter(c => c.size > image.w * image.h * 0.005)
+            .sort((a, b) => b.size - a.size).slice(0, 4)
+            .map(c => ({ x: c.cx / image.w, y: c.cy / image.h }));
+          if (!posPoints.length) posPoints = [{ x: 0.5, y: 0.5 }];
+        }
+        segQuality = E.maskQuality(early, image.rgba, image.w, image.h, { points: posPoints });
+        lastSegMs = Math.round(performance.now() - _t0);
+        segProgress(96, 'اكتمل الفصل على كمبيوترك ✅');
+        return early;
+      }
+    }
     if (!image._salient) {
       segStatus('جارٍ تحليل الصورة: كشف اليد وفصل ما تحمله…', 8); segCheck(job);
       // v1.1.1 Safari: load models SEQUENTIALLY, never in parallel —
@@ -505,7 +553,10 @@ async function segmentImage(image, seed, job) {
       const salient = await (useNativeSam || (window.SpCamNative && !location.protocol.startsWith('http'))
           ? salientNative(image).catch(() => salientWeb(image))
           : salientWeb(image));
-      const hands = await detectHand(image);
+      // v1.4.2: iPhone loads ONE small model only (U2Net), never
+      // MediaPipe+SlimSAM together — that blew Safari memory 3 times.
+      const hands = IS_IOS ? null : await detectHand(image);
+      if (IS_IOS) await freeHeavyModels(); // release U2Net session at once
       image._salient = salient;
       handLandmarks = hands;
       handMask = hands ? E.handMaskFromLandmarks(hands, image.w, image.h) : null;
@@ -522,6 +573,24 @@ async function segmentImage(image, seed, job) {
     }
     segCheck(job);
     segStatus('جارٍ تحديد القطعة بأجزائها (' + posPoints.length + ' نقطة)…', 55);
+    // v1.4.2: heavy segmentation on Ahmed's PC whenever it is available
+    const serverMask = await segmentOnServer(image, posPoints, job);
+    if (serverMask) {
+      segQuality = E.maskQuality(serverMask, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
+      lastSegMs = Math.round(performance.now() - _t0);
+      segProgress(96, 'اكتمل الفصل على كمبيوترك ✅');
+      return serverMask;
+    }
+    if (IS_IOS) {
+      // strict-memory phone fallback: GrabCut per point, no SAM at all
+      segStatus('الكمبيوتر غير متاح — فصل خفيف على الهاتف دون نماذج ثقيلة…', 70);
+      const m = E.mergeMasks(posPoints.map(pt =>
+        E.segment(image.rgba, image.w, image.h, { x: pt.x * image.w, y: pt.y * image.h })), image.w, image.h);
+      const refined = E.refineMask(m, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
+      segQuality = E.maskQuality(refined, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
+      lastSegMs = Math.round(performance.now() - _t0);
+      return refined;
+    }
     let best = pickBestCandidate(
       await samCandidates(image, posPoints, negPoints), image, posPoints);
     if (!best || !best.q.ok || (best.bgNeg && best.bgNeg.length)) {
@@ -773,7 +842,7 @@ function rebuild() {
   mesh = E.buildMesh(mask, depth, img.w, img.h, {
     widthMM: settings.width, depthMM: settings.depth,
     baseMM: settings.baseOn ? settings.base : 0.4,
-    grid: IS_IOS ? Math.min(settings.grid, 150) : settings.grid, smooth: settings.smooth / 100, rgba: img.rgba
+    grid: IS_IOS ? Math.min(settings.grid, 110) : settings.grid, smooth: settings.smooth / 100, rgba: img.rgba
   });
   const s = mesh.stats;
   $('stats').innerHTML =
@@ -1056,8 +1125,8 @@ const viewer = (() => {
     return M;
   }
   function draw() {
-    const dpr = Math.min(devicePixelRatio || 1, IS_IOS ? 1.5 : 2);
-    const wpx = cv.clientWidth * dpr, hpx = (IS_IOS ? 380 : 420) * dpr;
+    const dpr = Math.min(devicePixelRatio || 1, IS_IOS ? 1 : 2);
+    const wpx = cv.clientWidth * dpr, hpx = (IS_IOS ? 320 : 420) * dpr;
     if (cv.width !== wpx || cv.height !== hpx) { cv.width = wpx; cv.height = hpx; }
     gl.viewport(0, 0, cv.width, cv.height);
     gl.clearColor(0.02, 0.10, 0.26, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -1179,7 +1248,7 @@ async function syncProjectToServer() {
   try {
     const photo = await canvasBlob(img.canvas, 'image/jpeg', 0.9);
     const pc = $('piece-canvas');
-    const piece = mask && pc && pc.width === img.w ? await canvasBlob(pc, 'image/png') : null;
+    const piece = mask && pc && pc.width > 2 ? await canvasBlob(pc, 'image/png') : null;
     await serverFetch('/api/projects', { method: 'POST', body: JSON.stringify({
       id: currentProjectId, name: currentProjectName, updated: Date.now(),
       stage: mesh ? 'mesh' : mask ? 'seg' : 'photo', w: img.w, h: img.h,
@@ -1227,7 +1296,7 @@ async function serverGenerate() {
   setJob(2, 'إرسال المهمة إلى كمبيوترك…');
   try {
     const pc = $('piece-canvas');
-    const piece = pc && pc.width === img.w ? await canvasBlob(pc, 'image/png') : null;
+    const piece = pc && pc.width > 2 ? await canvasBlob(pc, 'image/png') : null;
     const { job } = await serverFetch('/api/jobs', { method: 'POST', body: JSON.stringify({
       projectId: currentProjectId, w: img.w, h: img.h,
       rgba: bytesToB64(new Uint8Array(img.rgba.buffer, img.rgba.byteOffset, img.rgba.byteLength)),
