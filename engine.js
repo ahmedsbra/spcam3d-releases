@@ -72,6 +72,11 @@ function modelLik(rgba, i, model) {
 /* seed: {x,y} in pixels or null for automatic (centre prior).
    Returns Uint8Array mask 0/1. */
 function segment(rgba, w, h, seed) {
+  const skin = skinMask(rgba, w, h);
+  let seedSkin = 0, seedN = 0;
+  if (seed) for (let y = Math.max(0, seed.y - 4); y < Math.min(h, seed.y + 5); y++)
+    for (let x = Math.max(0, seed.x - 4); x < Math.min(w, seed.x + 5); x++) { seedSkin += skin[y * w + x]; seedN++; }
+  const skinPenalty = seed && seedN && seedSkin / seedN > 0.6 ? 0 : 2.6;
   const cx = seed ? seed.x : w / 2, cy = seed ? seed.y : h / 2;
   const fr = Math.max(4, Math.min(w, h) * (seed ? 0.085 : 0.15));
   // automatic: sample an annulus around centre (a gear's centre hole must not
@@ -89,6 +94,7 @@ function segment(rgba, w, h, seed) {
       const p = y * w + x, i = p * 4;
       let s = modelLik(rgba, i, fg) - modelLik(rgba, i, bg);
       s += 1.1 * (1 - Math.hypot(x - cx, y - cy) / maxD); // centre/seed prior
+      if (skin[p]) s -= skinPenalty; // the hand is never the piece
       score[p] = s; mask[p] = s > 0 ? 1 : 0;
     }
   };
@@ -463,7 +469,190 @@ function export3MF(mesh) {
 }
 const EXPORTERS = { stl: exportSTL, obj: exportOBJ, ply: exportPLY, glb: exportGLB, '3mf': export3MF };
 
-const api = { segment, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+
+/* ---------- skin/hand exclusion + SAM prompt/mask logic (v1.0.1) ----------
+   A salient-object model (U2Net) returns hand+piece together; subtracting
+   skin leaves the piece, whose components give positive prompt points for
+   SlimSAM, while skin areas give negative points. SlimSAM then returns the
+   piece silhouette (transparent parts included). */
+function skinMask(rgba, w, h) {
+  const out = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) {
+    const i = p * 4, r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    const cr = (r - y) * 0.713 + 128, cb = (b - y) * 0.564 + 128;
+    const s1 = cr > 133 && cr < 173 && cb > 77 && cb < 127;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+    const sat = mx === 0 ? 0 : d / mx * 255;
+    let hue = 0;
+    if (d > 0) {
+      if (mx === r) hue = (60 * ((g - b) / d)) % 360;
+      else if (mx === g) hue = 60 * ((b - r) / d) + 120;
+      else hue = 60 * ((r - g) / d) + 240;
+      if (hue < 0) hue += 360;
+    }
+    const s2 = (hue < 50 || hue > 340) && sat > 30 && sat < 180 && mx > 60;
+    out[p] = s1 && s2 ? 1 : 0;
+  }
+  return out;
+}
+function dilate(mask, w, h, n) {
+  let m = mask;
+  for (let i = 0; i < n; i++) {
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = 0;
+      for (let dy = -1; dy <= 1 && !v; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx >= 0 && yy >= 0 && xx < w && yy < h && m[yy * w + xx]) { v = 1; break; }
+      }
+      out[y * w + x] = v;
+    }
+    m = out;
+  }
+  return m;
+}
+function morphIter(mask, w, h, op, n) {
+  let m = mask;
+  for (let i = 0; i < n; i++) m = morph(m, w, h, op);
+  return m;
+}
+function components(mask, w, h) {
+  const label = new Int32Array(w * h).fill(-1), comps = [];
+  for (let s = 0; s < w * h; s++) {
+    if (!mask[s] || label[s] >= 0) continue;
+    const id = comps.length, stack = [s]; label[s] = id;
+    let size = 0, sx = 0, sy = 0;
+    while (stack.length) {
+      const p = stack.pop(), x = p % w, y = (p / w) | 0;
+      size++; sx += x; sy += y;
+      if (x > 0 && mask[p - 1] && label[p - 1] < 0) { label[p - 1] = id; stack.push(p - 1); }
+      if (x < w - 1 && mask[p + 1] && label[p + 1] < 0) { label[p + 1] = id; stack.push(p + 1); }
+      if (y > 0 && mask[p - w] && label[p - w] < 0) { label[p - w] = id; stack.push(p - w); }
+      if (y < h - 1 && mask[p + w] && label[p + w] < 0) { label[p + w] = id; stack.push(p + w); }
+    }
+    comps.push({ id, size, cx: sx / size, cy: sy / size });
+  }
+  return { label, comps };
+}
+function fillHoles(mask, w, h) {
+  const seen = new Uint8Array(w * h), stack = [];
+  for (let x = 0; x < w; x++) { stack.push(x, (h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { stack.push(y * w, y * w + w - 1); }
+  while (stack.length) {
+    const p = stack.pop();
+    if (seen[p] || mask[p]) continue;
+    seen[p] = 1;
+    const x = p % w, y = (p / w) | 0;
+    if (x > 0) stack.push(p - 1);
+    if (x < w - 1) stack.push(p + 1);
+    if (y > 0) stack.push(p - w);
+    if (y < h - 1) stack.push(p + w);
+  }
+  const out = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) out[p] = mask[p] || !seen[p] ? 1 : 0;
+  return out;
+}
+/* salient: Float32Array/Uint8Array probability 0..1 (or 0..255).
+   Returns {points:[{x,y} 0..1], negatives:[...], candidate:Uint8Array, skin} */
+function candidatePoints(rgba, salient, w, h) {
+  const skin = skinMask(rgba, w, h);
+  const scale = salient instanceof Uint8Array ? 1 / 255 : 1;
+  let cand = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) cand[p] = salient[p] * scale > 0.5 && !skin[p] ? 1 : 0;
+  cand = morphIter(cand, w, h, 'open', Math.max(1, Math.round(Math.min(w, h) / 220)));
+  const { label, comps } = components(cand, w, h);
+  const usable = comps.filter(c => c.size > 0.002 * w * h)
+    .map(c => ({ ...c, rank: c.size * (1.2 - Math.hypot(c.cx / w - 0.5, c.cy / h - 0.5)) }))
+    .sort((a, b) => b.rank - a.rank);
+  const keep = usable.filter((c, i) => i === 0 || c.size > 0.15 * usable[0].size).slice(0, 3);
+  const candidate = new Uint8Array(w * h);
+  const keepIds = new Set(keep.map(c => c.id));
+  for (let p = 0; p < w * h; p++) candidate[p] = keepIds.has(label[p]) ? 1 : 0;
+  const points = keep.map(c => {
+    // pixel of the component nearest its centroid
+    let best = null, bd = 1e18;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (label[y * w + x] !== c.id) continue;
+      const d = (x - c.cx) ** 2 + (y - c.cy) ** 2;
+      if (d < bd) { bd = d; best = { x: x / w, y: y / h }; }
+    }
+    return best;
+  }).filter(Boolean);
+  if (!points.length) points.push({ x: 0.5, y: 0.5 });
+  const negatives = [];
+  const skinPts = [];
+  for (let y = 0; y < h; y += 3) for (let x = 0; x < w; x += 3) {
+    const p = y * w + x;
+    if (salient[p] * scale > 0.6 && skin[p]) skinPts.push({ x: x / w, y: y / h });
+  }
+  for (let n = 0; n < 3 && skinPts.length; n++) {
+    let best = null, bs = -1e18;
+    for (const q of skinPts) {
+      const dmin = Math.min(...points.concat(negatives).map(pt => Math.hypot(q.x - pt.x, q.y - pt.y)));
+      const score = dmin - 0.2 * Math.hypot(q.x - 0.5, q.y - 0.5);
+      if (score > bs) { bs = score; best = q; }
+    }
+    if (best && bs > 0.1) negatives.push(best); else break;
+  }
+  return { points, negatives, candidate, skin };
+}
+function postProcess(mask, w, h, seed) {
+  const it = Math.max(1, Math.round(Math.min(w, h) / 220));
+  let m = morphIter(mask, w, h, 'open', it);
+  const { label, comps } = components(m, w, h);
+  if (comps.length) {
+    const largest = comps.reduce((a, b) => b.size > a.size ? b : a);
+    let keep = largest;
+    if (seed) {
+      const sid = label[Math.min(h - 1, Math.floor(seed.y * h)) * w + Math.min(w - 1, Math.floor(seed.x * w))];
+      const sc = comps.find(c => c.id === sid);
+      if (sc && sc.size > 0.3 * largest.size) keep = sc;
+    }
+    m = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) m[p] = label[p] === keep.id ? 1 : 0;
+    const grown = dilate(m, w, h, it);
+    const near = dilate(mask, w, h, 1);
+    for (let p = 0; p < w * h; p++) m[p] = grown[p] && near[p] ? 1 : 0;
+  }
+  m = morphIter(m, w, h, 'close', Math.max(1, Math.round(Math.min(w, h) / 300)));
+  m = fillHoles(m, w, h);
+  const fin = components(m, w, h);
+  if (fin.comps.length > 1) {
+    const largest = fin.comps.reduce((a, b) => b.size > a.size ? b : a);
+    const out = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) out[p] = fin.label[p] === largest.id ? 1 : 0;
+    m = out;
+  }
+  return m;
+}
+/* Choose among SAM's 3 masks: predicted IoU, penalise skin content and
+   oversized coverage (hand+piece), reward containing the prompt points. */
+function chooseMask(masks, scores, rgba, w, h, points) {
+  const skin = skinMask(rgba, w, h);
+  let best = null;
+  masks.forEach((mask, k) => {
+    let area = 0, skinArea = 0;
+    for (let p = 0; p < w * h; p++) if (mask[p]) { area++; if (skin[p]) skinArea++; }
+    if (!area) return;
+    const cov = area / (w * h), skinFrac = skinArea / area;
+    const contains = points.reduce((s, pt) =>
+      s + (mask[Math.min(h - 1, Math.floor(pt.y * h)) * w + Math.min(w - 1, Math.floor(pt.x * w))] ? 1 : 0), 0) / points.length;
+    let score = (scores[k] || 0) - 2 * skinFrac - 0.8 * cov + 0.3 * contains;
+    if (cov > 0.45 || cov < 0.015) score -= 0.5;
+    if (!best || score > best.score) best = { score, index: k, mask, cov, skinFrac };
+  });
+  return best;
+}
+/* Fallback when SAM is unavailable: salient minus skin, closed and filled. */
+function refineSalient(rgba, salient, w, h) {
+  const { candidate, points } = candidatePoints(rgba, salient, w, h);
+  let m = morphIter(candidate, w, h, 'close', Math.max(2, Math.round(Math.min(w, h) / 90)));
+  m = fillHoles(m, w, h);
+  return postProcess(m, w, h, points[0]);
+}
+
+const api = { segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
