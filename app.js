@@ -213,10 +213,10 @@ async function checkResume() {
       const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
       if (p) {
         await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
-        toast('حُدّث البرنامج إلى v2.9.0 ✅ واستُرجع مشروعك كما كان');
+        toast('حُدّث البرنامج إلى v2.10.0 ✅ واستُرجع مشروعك كما كان');
         return;
       }
-      toast('حُدّث البرنامج إلى v2.9.0 ✅');
+      toast('حُدّث البرنامج إلى v2.10.0 ✅');
     }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
@@ -481,7 +481,7 @@ async function runSegmentation(image) {
   try {
     let result = await segmentImage(target, null, job);
     segCheck(job);
-    if (result && !(segQuality && segQuality.golden)) { // v2.9.0 final guard: background zero
+    if (result && !(segQuality && segQuality.golden)) { // v2.7.0 final guard: background zero
       result = E.purgeBackground(result, target.rgba, target.w, target.h, posPoints);
       segQuality = E.maskQuality(result, target.rgba, target.w, target.h, { hand: handMask, points: posPoints });
     }
@@ -725,7 +725,7 @@ async function segmentImage(image, seed, job) {
       let early = await segmentOnServer(image, posPoints, job);
       if (early) early = E.refineMask(early, image.rgba, image.w, image.h, { points: posPoints }); // v2.7.0 backgrounds ignored entirely
       if (early && !E.maskQuality(early, image.rgba, image.w, image.h, { points: posPoints }).ok) {
-        early = null; if (!hadPoints) posPoints = []; // v2.9.0 auto re-separation: fall through, never ✅ with background
+        early = null; if (!hadPoints) posPoints = []; // v2.7.0 auto re-separation: fall through, never ✅ with background
       }
       if (early) {
         if (!posPoints.length) {
@@ -905,7 +905,7 @@ function pieceCropCanvas() {
   // v1.4.1: crop tightly to the piece bounds (+padding) so the preview
   // fills its frame; before, the full photo was drawn and the piece sat
   // small/cropped at the bottom under a huge empty checkerboard.
-  const box = E.maskBBox(mask, img.w, img.h, 0.015); // v2.9.0 tight crop, piece details fill frame
+  const box = E.maskBBox(mask, img.w, img.h, 0.015); // v2.7.0 tight crop, piece details fill frame
   if (!box) return null;
   const painted = E.inpaintSkin(img.rgba, mask, img.w, img.h); // no finger visible
   const cv = document.createElement('canvas'); cv.width = box.w; cv.height = box.h;
@@ -933,7 +933,7 @@ function drawPiece() {
   pctx.drawImage(crop, 0, 0);
   // fit inside the card preserving aspect, never cropped, height capped
   const availW = (cv.parentElement ? cv.parentElement.clientWidth - 32 : 560) || 560;
-  const maxH = Math.min(640, Math.round((window.innerHeight || 700) * 0.74)); // v2.9.0 larger detailed preview
+  const maxH = Math.min(640, Math.round((window.innerHeight || 700) * 0.74)); // v2.7.0 larger detailed preview
   const scale = Math.min(availW / crop.width, maxH / crop.height);
   cv.style.width = Math.max(120, Math.round(crop.width * scale)) + 'px';
   cv.style.height = Math.max(80, Math.round(crop.height * scale)) + 'px';
@@ -1501,11 +1501,184 @@ const _btnMulti = $('btn-multi-photos'); if (_btnMulti) _btnMulti.onclick = () =
 const _fileVideo = $('file-video'); if (_fileVideo) _fileVideo.onchange = e => { if (e.target.files[0]) onOrbitVideo(e.target.files[0]); e.target.value = ''; };
 const _fileMulti = $('file-multi'); if (_fileMulti) _fileMulti.onchange = e => { if (e.target.files.length) onMultiPhotos(e.target.files); e.target.value = ''; };
 
+/* ---------- v2.10.0 zoom + autofocus ----------
+   Ahmed: «احتاج زوم وفوكس فوكس اوتوماتيكي» (small pink USB piece).
+   Hardware zoom/focus via MediaTrack constraints where the browser
+   exposes them; Safari/iPhone usually does not, so honestly fall back
+   to high-quality digital zoom cropped from the full-resolution frame
+   (never an upscaled preview) + sharpness-measured autofocus guidance.
+   Pinch to zoom, slider, +/-, tap the piece for a yellow focus box,
+   continuous autofocus re-checks sharpness and refocuses on drop,
+   and capture waits briefly for focus before shooting. Burst and
+   flash paths are unchanged. */
+let camZoom = 1, camZoomMax = 5, camHwZoom = false, camHwFocus = false;
+let camFocus = { x: 0.5, y: 0.5 }, camFocusTimer = null, camLastSharp = 0, camFocusing = false;
+function camTrack() { return camStream && camStream.getVideoTracks()[0]; }
+function camCaps() { const t = camTrack(); try { return (t && t.getCapabilities && t.getCapabilities()) || {}; } catch (e) { return {}; } }
+function focusStatus(msg) { const el = $('focus-status'); if (el) el.textContent = msg; }
+function showFocusBox(x, y, sticky) {
+  const box = $('focus-box'); if (!box) return;
+  box.style.display = 'block';
+  box.style.left = (x * 100) + '%'; box.style.top = (y * 100) + '%';
+  box.style.borderColor = sticky ? '#7CFC9B' : '#FFD400';
+  clearTimeout(box._t);
+  box._t = setTimeout(() => { box.style.display = 'none'; }, sticky ? 2600 : 1500);
+}
+async function applyCamConstraints(adv) {
+  const t = camTrack(); if (!t || !t.applyConstraints) return false;
+  try { await t.applyConstraints({ advanced: [adv] }); return true; } catch (e) { return false; }
+}
+async function setCamZoom(z) {
+  camZoom = Math.max(1, Math.min(camZoomMax, Number(z) || 1));
+  const slider = $('cam-zoom'); if (slider) { slider.max = camZoomMax; slider.value = camZoom; }
+  const label = $('cam-zoom-label'); if (label) label.textContent = '🔍 ' + camZoom.toFixed(1) + '×';
+  const v = $('cam');
+  if (camHwZoom) {
+    const caps = camCaps();
+    const hz = caps.zoom ? Math.max(caps.zoom.min || 1, Math.min(caps.zoom.max || camZoom, camZoom)) : camZoom;
+    if (await applyCamConstraints({ zoom: hz })) { v.style.transform = ''; return camZoom; }
+    camHwZoom = false; // hardware refused: digital from full-res frame
+  }
+  v.style.transformOrigin = (camFocus.x * 100) + '% ' + (camFocus.y * 100) + '%';
+  v.style.transform = camZoom > 1.01 ? 'scale(' + camZoom + ')' : '';
+  return camZoom;
+}
+/* Sharpness (Laplacian variance) of a small crop around the focus
+   point, honouring the digital-zoom crop actually being captured. */
+function frameSharpness(v, fx, fy) {
+  try {
+    if (!v.videoWidth) return 0;
+    const crop = digitalCropRect(v);
+    const S = 96, cv = document.createElement('canvas'); cv.width = S; cv.height = S;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    const cw = crop.w * 0.34, ch = crop.h * 0.34;
+    const sx = Math.max(crop.x, Math.min(crop.x + crop.w - cw, crop.x + fx * crop.w - cw / 2));
+    const sy = Math.max(crop.y, Math.min(crop.y + crop.h - ch, crop.y + fy * crop.h - ch / 2));
+    ctx.drawImage(v, sx, sy, cw, ch, 0, 0, S, S);
+    const d = ctx.getImageData(0, 0, S, S).data, g = new Float32Array(S * S);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) g[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    let mean = 0, n = 0; const lap = [];
+    for (let y = 1; y < S - 1; y++) for (let x = 1; x < S - 1; x++) {
+      const i = y * S + x, l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - S] - g[i + S];
+      lap.push(l); mean += l; n++;
+    }
+    mean /= Math.max(1, n);
+    let variance = 0; for (const l of lap) variance += (l - mean) * (l - mean);
+    return Math.round(variance / Math.max(1, n));
+  } catch (e) { return 0; }
+}
+function digitalCropRect(v) {
+  const W = v.videoWidth, H = v.videoHeight;
+  if (camHwZoom || camZoom <= 1.01) return { x: 0, y: 0, w: W, h: H };
+  const w = W / camZoom, h = H / camZoom;
+  const x = Math.max(0, Math.min(W - w, camFocus.x * W - w / 2));
+  const y = Math.max(0, Math.min(H - h, camFocus.y * H - h / 2));
+  return { x, y, w, h };
+}
+async function autofocusAt(x, y, reason) {
+  camFocus = { x: Math.max(0.02, Math.min(0.98, x)), y: Math.max(0.02, Math.min(0.98, y)) };
+  showFocusBox(camFocus.x, camFocus.y, false);
+  if (!camStream || camFocusing) return camLastSharp;
+  camFocusing = true;
+  const v = $('cam'), before = frameSharpness(v, camFocus.x, camFocus.y);
+  focusStatus('🎯 جارٍ الفوكس التلقائي على القطعة…');
+  const caps = camCaps(); let applied = false;
+  const modes = caps.focusMode || [];
+  const mode = modes.includes('continuous') ? 'continuous' : modes.includes('single-shot') ? 'single-shot' : null;
+  if (mode) {
+    applied = await applyCamConstraints({ focusMode: mode, pointsOfInterest: [{ x: camFocus.x, y: camFocus.y }] });
+    if (!applied) applied = await applyCamConstraints({ focusMode: mode });
+  }
+  camHwFocus = applied;
+  await sleep(applied ? 550 : 260);
+  let sharp = frameSharpness(v, camFocus.x, camFocus.y);
+  if (sharp < Math.max(60, before * 0.8)) { // one honest retry, never a long hang
+    if (mode) await applyCamConstraints({ focusMode: 'single-shot', pointsOfInterest: [{ x: camFocus.x, y: camFocus.y }] }).catch(() => {});
+    await sleep(420);
+    sharp = Math.max(sharp, frameSharpness(v, camFocus.x, camFocus.y));
+  }
+  camLastSharp = sharp; camFocusing = false;
+  showFocusBox(camFocus.x, camFocus.y, true);
+  focusStatus(applied
+    ? '🎯 تم الفوكس التلقائي على القطعة ✅ (حدة ' + sharp + ') — المس أي مكان لإعادة التركيز، وقرّب بإصبعين للزوم.'
+    : '🎯 فوكس تلقائي بقياس الحدة (حدة ' + sharp + ') — Safari لا يتيح فوكس العتاد لصفحة الويب، والزوم رقمي عالي الجودة من الصورة كاملة الدقة. قرّب الجوال حتى تبلغ الحدة ذروتها ثم التقط.');
+  if (navigator.vibrate && reason === 'tap') navigator.vibrate(20);
+  return sharp;
+}
+function startContinuousAutofocus() {
+  clearInterval(camFocusTimer);
+  camFocusTimer = setInterval(async () => {
+    if (!camStream || document.hidden || camFocusing) return;
+    const sharp = frameSharpness($('cam'), camFocus.x, camFocus.y);
+    if (camLastSharp > 80 && sharp < camLastSharp * 0.55) await autofocusAt(camFocus.x, camFocus.y, 'auto');
+    else if (sharp > camLastSharp) camLastSharp = sharp;
+  }, 2600);
+}
+async function setupCameraControls() {
+  const caps = camCaps();
+  camHwZoom = !!(caps.zoom && caps.zoom.max > 1);
+  camZoomMax = camHwZoom ? Math.min(10, caps.zoom.max) : 5;
+  camZoom = 1; camFocus = { x: 0.5, y: 0.5 }; camLastSharp = 0;
+  await setCamZoom(1);
+  const modes = caps.focusMode || [];
+  if (modes.includes('continuous')) camHwFocus = await applyCamConstraints({ focusMode: 'continuous' });
+  focusStatus(camHwZoom || camHwFocus
+    ? '🎯 الفوكس التلقائي المستمر يعمل — المس القطعة لتركيزه عليها، وقرّب بإصبعين أو بالمنزلق للزوم حتى ' + camZoomMax.toFixed(1) + '×.'
+    : '🎯 الفوكس التلقائي بقياس الحدة يعمل — المس القطعة للتركيز عليها، وقرّب بإصبعين أو بالمنزلق للزوم الرقمي عالي الجودة حتى 5× من الصورة كاملة الدقة (Safari لا يتيح زوم/فوكس العتاد لصفحة الويب).');
+  startContinuousAutofocus();
+  setTimeout(() => { if (camStream) autofocusAt(0.5, 0.5, 'auto'); }, 650);
+}
+(function wireCameraControls() {
+  const wrap = $('cam-wrap'); if (!wrap) return;
+  const pointers = new Map(); let pinchDist = 0, pinchZoom = 1, tapStart = null;
+  wrap.addEventListener('pointerdown', e => {
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      pinchDist = Math.hypot(a.x - b.x, a.y - b.y); pinchZoom = camZoom; tapStart = null;
+    } else tapStart = { x: e.clientX, y: e.clientY, t: Date.now() };
+  });
+  wrap.addEventListener('pointermove', e => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 2 && pinchDist > 0) {
+      const [a, b] = [...pointers.values()];
+      setCamZoom(pinchZoom * Math.hypot(a.x - b.x, a.y - b.y) / pinchDist);
+    }
+  });
+  const endPointer = e => {
+    const wasTap = tapStart && pointers.size === 1 && Date.now() - tapStart.t < 350 &&
+      Math.hypot(e.clientX - tapStart.x, e.clientY - tapStart.y) < 12;
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) pinchDist = 0;
+    if (wasTap && camStream) {
+      const r = wrap.getBoundingClientRect();
+      // undo digital-zoom preview scaling so the tap lands on the piece
+      let fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+      if (!camHwZoom && camZoom > 1.01) {
+        fx = camFocus.x + (fx - camFocus.x) / camZoom;
+        fy = camFocus.y + (fy - camFocus.y) / camZoom;
+      }
+      autofocusAt(fx, fy, 'tap');
+    }
+    tapStart = null;
+  };
+  wrap.addEventListener('pointerup', endPointer);
+  wrap.addEventListener('pointercancel', endPointer);
+  if ($('cam-zoom')) $('cam-zoom').oninput = e => setCamZoom(parseFloat(e.target.value));
+  if ($('btn-zoom-in')) $('btn-zoom-in').onclick = () => setCamZoom(camZoom + 0.5);
+  if ($('btn-zoom-out')) $('btn-zoom-out').onclick = () => setCamZoom(camZoom - 0.5);
+  if ($('btn-zoom-reset')) $('btn-zoom-reset').onclick = () => setCamZoom(1);
+  if ($('btn-autofocus')) $('btn-autofocus').onclick = () => autofocusAt(camFocus.x, camFocus.y, 'tap');
+})();
 async function startCamera() {
   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
     try {
-      camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
-      $('cam').srcObject = camStream; show('scr-cam'); return true;
+      camStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+      $('cam').srcObject = camStream; show('scr-cam');
+      await setupCameraControls();
+      return true;
     } catch (e) { /* fall back below */ }
   }
   return false;
@@ -1656,9 +1829,20 @@ async function setTorch(on) {
   return false;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+function drawCaptureCanvas(v) {
+  // digital zoom crops the full-resolution frame (never upscales preview)
+  const crop = digitalCropRect(v);
+  const cv = document.createElement('canvas');
+  cv.width = Math.max(2, Math.round(crop.w)); cv.height = Math.max(2, Math.round(crop.h));
+  const ctx = cv.getContext('2d');
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(v, crop.x, crop.y, crop.w, crop.h, 0, 0, cv.width, cv.height);
+  return cv;
+}
 async function captureFrameBlob() {
   const v = $('cam');
   if (!v.videoWidth) throw new Error('الكاميرا لم تجهز بعد');
+  await autofocusAt(camFocus.x, camFocus.y, 'capture'); // focus first, brief
   const wantFlash = settings.flash === 'on' ||
     (settings.flash === 'auto' && frameBrightness(v) < 85);
   let torchOn = false;
@@ -1669,16 +1853,12 @@ async function captureFrameBlob() {
       $('flash-note').textContent = 'متصفح هذا الجهاز لا يدعم فلاش الكاميرا مباشرة — أضاءت الشاشة بيضاء لحظة الالتقاط بديلاً.';
       const ov = $('flash-overlay'); ov.style.display = 'block';
       await sleep(350);
-      const cv0 = document.createElement('canvas');
-      cv0.width = v.videoWidth; cv0.height = v.videoHeight;
-      cv0.getContext('2d').drawImage(v, 0, 0);
+      const cv0 = drawCaptureCanvas(v);
       ov.style.display = 'none';
       return canvasBlob(cv0, 'image/jpeg', 0.92);
     }
   }
-  const cv = document.createElement('canvas');
-  cv.width = v.videoWidth; cv.height = v.videoHeight;
-  cv.getContext('2d').drawImage(v, 0, 0);
+  const cv = drawCaptureCanvas(v);
   if (torchOn) await setTorch(false);
   return canvasBlob(cv, 'image/jpeg', 0.92);
 }
@@ -1690,7 +1870,12 @@ $('btn-shoot').onclick = async () => {
     onPhoto(blob, extraMode);
   } catch (err) { toast('تعذّر الالتقاط: ' + err.message); }
 };
-function stopCam() { if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; } }
+function stopCam() {
+  clearInterval(camFocusTimer); camFocusTimer = null;
+  if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+  const v = $('cam'); if (v) v.style.transform = '';
+  camZoom = 1;
+}
 document.querySelectorAll('[data-back]').forEach(b => b.onclick = () => { stopCam(); burstMode = false; show('scr-home'); });
 
 /* ---------- WebGL viewer (touch rotate/flip/zoom/pan, inertia) ---------- */
@@ -1706,7 +1891,7 @@ const viewer = (() => {
     float fill=max(dot(N,normalize(vec3(-0.65,-0.15,0.55))),0.0)*0.38;
     float rim=pow(1.0-max(N.z,0.0),2.2)*0.55;
     vec3 H=normalize(normalize(vec3(0.45,0.75,0.85))+vec3(0.0,0.0,1.0));
-    float spec=pow(max(dot(N,H),0.0),64.0)*0.34; // v2.9.0 metallic reference lighting
+    float spec=pow(max(dot(N,H),0.0),64.0)*0.34; // v2.8.0 metallic reference lighting
     vec3 col=vc*(0.30+0.82*key+fill)+vec3(0.55,0.75,1.0)*rim*0.42+spec;
     gl_FragColor=vec4(min(col,vec3(1.0)),1.0); }`;
   function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
@@ -1775,7 +1960,7 @@ const viewer = (() => {
     const wpx = cv.clientWidth * dpr, hpx = (IS_IOS ? 320 : 420) * dpr;
     if (cv.width !== wpx || cv.height !== hpx) { cv.width = wpx; cv.height = hpx; }
     gl.viewport(0, 0, cv.width, cv.height);
-    gl.clearColor(0.015, 0.06, 0.16, 1); // v2.9.0 dark reference background gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.clearColor(0.015, 0.06, 0.16, 1); // v2.8.0 dark reference background gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!count) return;
     gl.uniformMatrix4fv(locM, false, mat());
     { const cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry);
@@ -2063,7 +2248,7 @@ if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) e
    running, or a PC generation job is in flight. The project and the
    current screen are saved first and restored after the reload.
    Android keeps its native silent APK update, so file:// is skipped. */
-const APP_VERSION = '2.9.0';
+const APP_VERSION = '2.10.0';
 let pendingUpdateVersion = '', updateApplying = false;
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
 function isNewerVersion(a, b) {

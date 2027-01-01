@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>SpCam3d — صورة إلى مجسّم ثلاثي الأبعاد</title>
 <meta name="theme-color" content="#0b5ed7">
-<link rel="manifest" href="manifest.json?v=2.9.0">
+<link rel="manifest" href="manifest.json?v=2.10.0">
 <link rel="icon" href="icon-192.png">
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -45,7 +45,14 @@ input[type=number],select{background:#fff;color:#0b4fa8;border:0;border-radius:1
 .proj{display:flex;gap:10px;align-items:center;background:#0003;border-radius:12px;padding:8px;margin:8px 0}
 .proj img{width:54px;height:54px;object-fit:cover;border-radius:9px}
 footer{text-align:center;font-size:12px;opacity:.8;padding:8px}
-video#cam{width:100%;border-radius:14px;background:#000}
+video#cam{width:100%;border-radius:14px;background:#000;display:block;touch-action:none;transition:transform .12s ease-out}
+#cam-wrap{position:relative;overflow:hidden;border-radius:14px;background:#000;touch-action:none}
+#focus-box{position:absolute;width:74px;height:74px;border:3px solid #FFD400;border-radius:10px;box-shadow:0 0 0 2px #0008,0 0 18px #FFD40088;transform:translate(-50%,-50%);pointer-events:none;display:none;z-index:3}
+#focus-box::after{content:'';position:absolute;inset:31px;background:#FFD400;border-radius:50%}
+#cam-zoom-label{position:absolute;top:10px;inset-inline-start:10px;background:#000a;color:#FFD400;border-radius:999px;padding:4px 11px;font-weight:800;z-index:3;pointer-events:none}
+.cam-controls{display:flex;align-items:center;gap:8px;margin:10px 0}
+.cam-controls input[type=range]{flex:1}
+.cam-controls .chip{min-width:52px;font-size:19px;text-align:center}
 .seg-tools{display:flex;gap:8px;flex-wrap:wrap}
 #seg-canvas{transition:transform .28s ease,filter .28s ease,box-shadow .28s ease}
 #seg-canvas.lifted{transform:scale(1.025);filter:brightness(1.14) saturate(1.12);box-shadow:0 18px 44px #000a,0 0 0 3px #7CFC9B,0 0 34px #0dcaf0aa}
@@ -55,7 +62,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
 </head>
 <body>
 <div id="upd"></div>
-<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v2.9.0</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
+<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v2.10.0</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
 <main>
 <!-- HOME -->
 <section id="scr-home" class="screen on">
@@ -100,7 +107,21 @@ video#cam{width:100%;border-radius:14px;background:#000}
 <!-- CAMERA -->
 <section id="scr-cam" class="screen">
   <div class="card">
-    <video id="cam" autoplay playsinline muted></video>
+    <div id="cam-wrap">
+      <video id="cam" autoplay playsinline muted></video>
+      <div id="focus-box"></div>
+      <div id="cam-zoom-label">🔍 1.0×</div>
+    </div>
+    <div class="cam-controls" aria-label="زوم الكاميرا">
+      <button class="chip" id="btn-zoom-out" title="تصغير">−</button>
+      <input type="range" id="cam-zoom" min="1" max="5" step="0.1" value="1" aria-label="الزوم">
+      <button class="chip" id="btn-zoom-in" title="تكبير">+</button>
+    </div>
+    <div class="row">
+      <button class="btn alt small" id="btn-autofocus">🎯 فوكس تلقائي</button>
+      <button class="btn ghost small" id="btn-zoom-reset">🔍 زوم 1×</button>
+    </div>
+    <p class="note" id="focus-status">🎯 الفوكس التلقائي يعمل باستمرار — المس القطعة لتركيز الفوكس عليها، وقرّب بإصبعين للزوم.</p>
     <button class="btn alt" id="btn-flash">⚡ الفلاش: يعمل عند التصوير</button>
     <p class="note" id="flash-note"></p>
     <button class="btn" id="btn-shoot">📸 التقط الصورة</button>
@@ -240,7 +261,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v2.9.0 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
+<footer>SpCam3d v2.10.0 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>
@@ -252,7 +273,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
 <input type="file" id="file-burst-gallery" accept="image/*" multiple hidden>
 <div id="boot-err" style="display:none;background:#7a1020;color:#fff;border-radius:12px;padding:14px;margin:12px;font-size:15px;line-height:1.7"></div>
 <script>window.addEventListener('error',function(e){var d=document.getElementById('boot-err');if(d&&!window.__spcamReady){d.style.display='block';d.textContent='تعذّر بدء البرنامج على هذا المتصفح. أغلق الصفحة وافتح الرابط من جديد، وإن تكرر فامسح بيانات الموقع من إعدادات Safari ثم افتحه.';}});</script>
-<script src="engine.js?v=2.9.0"></script>
-<script src="app.js?v=2.9.0"></script>
+<script src="engine.js?v=2.10.0"></script>
+<script src="app.js?v=2.10.0"></script>
 </body>
 </html>
