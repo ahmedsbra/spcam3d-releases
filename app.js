@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const E = window.SpCamEngine;
 const settings = Object.assign(
-  { width: 60, depth: 14, smooth: 55, detail: 35, baseOn: true, base: 2, grid: 150 },
+  { width: 60, depth: 14, smooth: 55, detail: 35, baseOn: true, base: 2, grid: 150, flash: 'on' },
   JSON.parse(localStorage.getItem('spcam3d-settings') || '{}'));
 function saveSettings() { localStorage.setItem('spcam3d-settings', JSON.stringify(settings)); }
 function toast(msg) { const t = $('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 3400); }
@@ -20,6 +20,14 @@ let mask = null;         // Uint8Array
 let extraDepths = [];    // depth maps from extra photos (same size as main after resize)
 let mesh = null;
 let tool = 'tap';
+let posPoints = [], negPoints = [], segHistory = [];
+let handMask = null, handLandmarks = null, segQuality = null, pieceWhite = false;
+function pushHistory() {
+  if (!mask) return;
+  segHistory.push({ mask: Uint8Array.from(mask), pos: posPoints.map(q => ({ ...q })),
+    neg: negPoints.map(q => ({ ...q })) });
+  if (segHistory.length > 25) segHistory.shift();
+}
 
 async function loadImageSource(source) {
   const bmp = await createImageBitmap(source);
@@ -40,7 +48,7 @@ async function onPhoto(file, isExtra) {
       toast('أُضيفت الصورة الإضافية لتحسين العمق (' + extraDepths.length + ')');
       return;
     }
-    img = loaded; extraDepths = [];
+    img = loaded; extraDepths = []; posPoints = []; negPoints = []; segHistory = []; handMask = null; handLandmarks = null; segQuality = null;
     show('scr-seg');
     mask = await segmentImage(img, null);
     drawSeg();
@@ -202,44 +210,118 @@ async function samNative(image, points, negatives) {
   for (let i = 0; i < raw.length; i++) raw[i] = bin.charCodeAt(13 + i) ? 1 : -1;
   return decodeSamMasks(raw, scores, image);
 }
-async function segmentImage(image, seed) {
-  const seedPt = seed ? { x: seed.x / image.w, y: seed.y / image.h } : null;
+/* ---------- v1.1.0: hand detection + multi-part SAM + quality gate ---------- */
+let handLandmarkerPromise = null;
+async function detectHand(image) {
   try {
-    let points, negatives;
-    if (seedPt) {
-      points = [seedPt];
-      // negatives: skin areas away from the tap
-      const skin = E.skinMask(image.rgba, image.w, image.h);
-      const sal = new Float32Array(image.w * image.h);
-      for (let p = 0; p < sal.length; p++) sal[p] = skin[p] ? 0.9 : 0.1;
-      negatives = E.candidatePoints(image.rgba, sal, image.w, image.h).negatives
-        .filter(q => Math.hypot(q.x - seedPt.x, q.y - seedPt.y) > 0.18);
+    if (!handLandmarkerPromise) handLandmarkerPromise = (async () => {
+      const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+      const fileset = await vision.FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+      return vision.HandLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: MODEL_BASE + 'hand_landmarker.task', delegate: 'CPU' },
+        runningMode: 'IMAGE', numHands: 2,
+        minHandDetectionConfidence: 0.3, minHandPresenceConfidence: 0.3 });
+    })();
+    const landmarker = await Promise.race([handLandmarkerPromise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('hand timeout')), 25000))]);
+    const res = landmarker.detect(image.canvas);
+    const hands = (res.landmarks || []).map(hand => hand.map(pt => ({ x: pt.x, y: pt.y })));
+    return hands.length ? hands : null;
+  } catch (e) { console.warn('hand detection unavailable:', e); return null; }
+}
+async function samCandidates(image, points, negatives) {
+  const useNativeSam = window.SpCamNative && window.SpCamNative.segmentSAM;
+  const run = (pts, neg) => useNativeSam ? samNative(image, pts, neg) : samWeb(image, pts, neg);
+  const out = [];
+  const all = await run(points, negatives);
+  all.masks.forEach((m, k) => out.push({ mask: m, iou: all.scores[k] }));
+  if (points.length > 1) {
+    const perPoint = [];
+    for (const pt of points.slice(0, 6)) {
+      try {
+        const r = await run([pt], negatives);
+        let bk = 0; r.scores.forEach((v, k) => { if (v > r.scores[bk]) bk = k; });
+        perPoint.push(r.masks[bk]);
+        out.push({ mask: r.masks[bk], iou: r.scores[bk] });
+      } catch (e) { /* keep others */ }
     }
-    const useNativeSam = window.SpCamNative && window.SpCamNative.segmentSAM;
-    if (!seedPt) {
-      const salient = useNativeSam || (window.SpCamNative && !location.protocol.startsWith('http'))
-        ? await salientNative(image).catch(() => salientWeb(image))
-        : await salientWeb(image);
-      const cand = E.candidatePoints(image.rgba, salient, image.w, image.h);
-      points = cand.points; negatives = cand.negatives;
+    if (perPoint.length > 1)
+      out.push({ mask: E.mergeMasks(perPoint, image.w, image.h), iou: 0.8 });
+  }
+  return out;
+}
+function pickBestCandidate(cands, image, points) {
+  let best = null;
+  for (const c of cands) {
+    const refined = E.refineMask(c.mask, image.rgba, image.w, image.h, { hand: handMask, points });
+    const q = E.maskQuality(refined, image.rgba, image.w, image.h,
+      { hand: handMask, points, iou: c.iou });
+    if (!best || q.score > best.q.score) best = { mask: refined, q };
+  }
+  return best;
+}
+async function segmentImage(image, seed) {
+  // seed kept for extra-photo depth path: single tap point
+  if (seed) { posPoints = [{ x: seed.x / image.w, y: seed.y / image.h }]; }
+  const useNativeSam = window.SpCamNative && window.SpCamNative.segmentSAM;
+  try {
+    if (!image._salient) {
+      segStatus('جارٍ تحليل الصورة: كشف اليد وفصل ما تحمله…');
+      const [salient, hands] = await Promise.all([
+        (useNativeSam || (window.SpCamNative && !location.protocol.startsWith('http'))
+          ? salientNative(image).catch(() => salientWeb(image))
+          : salientWeb(image)),
+        detectHand(image)]);
       image._salient = salient;
+      handLandmarks = hands;
+      handMask = hands ? E.handMaskFromLandmarks(hands, image.w, image.h) : null;
+      if (hands) segStatus('تم كشف اليد واستبعادها، جارٍ فصل القطعة التي تحملها…');
     }
-    const { masks, scores } = useNativeSam
-      ? await samNative(image, points, negatives)
-      : await samWeb(image, points, negatives);
-    const best = E.chooseMask(masks, scores, image.rgba, image.w, image.h, points);
-    if (!best || best.cov < 0.01) throw new Error('SAM mask too small');
-    return E.postProcess(best.mask, image.w, image.h, points[0]);
+    if (!posPoints.length) {
+      const cand = E.candidatePointsV2(image.rgba, image._salient, image.w, image.h, handMask);
+      posPoints = cand.points; negPoints = cand.negatives;
+    } else if (!negPoints.length) {
+      const cand = E.candidatePointsV2(image.rgba, image._salient, image.w, image.h, handMask);
+      negPoints = cand.negatives.filter(q =>
+        posPoints.every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.12));
+    }
+    segStatus('جارٍ تحديد القطعة بأجزائها (' + posPoints.length + ' نقطة)…');
+    let best = pickBestCandidate(
+      await samCandidates(image, posPoints, negPoints), image, posPoints);
+    if (!best || !best.q.ok) {
+      // retry: salient-minus-skin/hand candidate + GrabCut per point, merged
+      segStatus('النتيجة الأولى غير دقيقة، أعيد المحاولة بطريقة أخرى…');
+      const cand = E.candidatePointsV2(image.rgba, image._salient, image.w, image.h, handMask);
+      const retryPts = [...posPoints];
+      for (const q of cand.points)
+        if (retryPts.every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.1)) retryPts.push(q);
+      const retry = pickBestCandidate(
+        await samCandidates(image, retryPts.slice(0, 6), negPoints), image, retryPts);
+      if (retry && (!best || retry.q.score > best.q.score)) { best = retry; posPoints = retryPts.slice(0, 6); }
+      const grab = E.mergeMasks(posPoints.map(pt =>
+        E.segment(image.rgba, image.w, image.h, { x: pt.x * image.w, y: pt.y * image.h })), image.w, image.h);
+      const grabRefined = E.refineMask(grab, image.rgba, image.w, image.h, { hand: handMask });
+      const grabQ = E.maskQuality(grabRefined, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
+      if (!best || grabQ.score > best.q.score) best = { mask: grabRefined, q: grabQ };
+    }
+    segQuality = best.q;
+    return best.mask;
   } catch (err) {
     console.warn('AI segmentation failed, fallback:', err);
-    try {
-      if (window.SpCamNative && window.SpCamNative.segmentAI && !seedPt) {
-        const salient = image._salient || await salientNative(image);
-        return E.refineSalient(image.rgba, salient, image.w, image.h);
-      }
-    } catch (e) { /* GrabCut below */ }
-    return E.segment(image.rgba, image.w, image.h, seed);
+    const pts = posPoints.length ? posPoints : [{ x: 0.5, y: 0.5 }];
+    const m = E.mergeMasks(pts.map(pt =>
+      E.segment(image.rgba, image.w, image.h, { x: pt.x * image.w, y: pt.y * image.h })), image.w, image.h);
+    const refined = E.refineMask(m, image.rgba, image.w, image.h, { hand: handMask });
+    segQuality = E.maskQuality(refined, image.rgba, image.w, image.h, { hand: handMask, points: pts });
+    return refined;
   }
+}
+async function resegment() {
+  if (!img) return;
+  toast('جارٍ فصل القطعة بأجزائها المختارة…');
+  mask = await segmentImage(img, null);
+  drawSeg();
 }
 
 /* ---------- segment screen ---------- */
@@ -264,9 +346,68 @@ function drawSeg() {
     if (mask[p] && (!mask[p - 1] || !mask[p + 1] || !mask[p - img.w] || !mask[p + img.w]))
       ctx.fillRect(x, y, 1.6, 1.6);
   }
-  $('seg-status').textContent = count > 200
-    ? 'تم فصل القطعة عن اليد والخلفية ✅ المس القطعة إن أردت تغيير الاختيار، أو صحّح بالفرشاة.'
-    : 'لم أجد قطعة واضحة — المس القطعة المقصودة في الصورة.';
+  // numbered positive points + hand landmarks
+  posPoints.forEach((pt, i) => {
+    const x = pt.x * img.w, y = pt.y * img.h;
+    ctx.beginPath(); ctx.arc(x, y, Math.max(9, img.w * 0.022), 0, 7);
+    ctx.fillStyle = '#ff2e63'; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.font = 'bold ' + Math.max(11, img.w * 0.026) + 'px system-ui';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(String(i + 1), x, y);
+  });
+  if (handLandmarks) {
+    ctx.fillStyle = 'rgba(255,80,80,.85)';
+    for (const hand of handLandmarks) for (const pt of hand) {
+      ctx.beginPath(); ctx.arc(pt.x * img.w, pt.y * img.h, 2.4, 0, 7); ctx.fill();
+    }
+  }
+  const q = segQuality;
+  $('seg-status').textContent = count <= 200
+    ? 'لم أجد قطعة واضحة — المس أجزاء القطعة المقصودة في الصورة.'
+    : q && q.ok
+      ? 'تم فصل القطعة عن اليد والخلفية ✅ (' + posPoints.length + ' جزء) المس جزءاً آخر لإضافته، أو نقطة مرقمة لإزالتها.'
+      : '⚠️ الفصل غير دقيق بعد — المس أجزاء القطعة الناقصة (الرأس/الجسم/المقبض) لإضافتها، أو احذف جزءاً زائداً.';
+  drawPiece();
+}
+function drawPiece() {
+  const cv = $('piece-canvas'); if (!cv || !img || !mask) return;
+  cv.width = img.w; cv.height = img.h;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, img.w, img.h);
+  if (pieceWhite) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, img.w, img.h); }
+  const out = ctx.createImageData(img.w, img.h);
+  for (let p = 0; p < img.w * img.h; p++) {
+    const i = p * 4;
+    if (mask[p]) { out.data[i] = img.rgba[i]; out.data[i + 1] = img.rgba[i + 1]; out.data[i + 2] = img.rgba[i + 2]; out.data[i + 3] = 255; }
+    else if (pieceWhite) { out.data[i] = out.data[i + 1] = out.data[i + 2] = 255; out.data[i + 3] = 255; }
+  }
+  const tmp = document.createElement('canvas'); tmp.width = img.w; tmp.height = img.h;
+  tmp.getContext('2d').putImageData(out, 0, 0);
+  ctx.drawImage(tmp, 0, 0);
+}
+async function savePiecePng() {
+  if (!img || !mask) return toast('افصل القطعة أولاً');
+  const cv = document.createElement('canvas'); cv.width = img.w; cv.height = img.h;
+  const ctx = cv.getContext('2d');
+  const out = ctx.createImageData(img.w, img.h);
+  for (let p = 0; p < img.w * img.h; p++) {
+    const i = p * 4;
+    if (mask[p]) { out.data[i] = img.rgba[i]; out.data[i + 1] = img.rgba[i + 1]; out.data[i + 2] = img.rgba[i + 2]; out.data[i + 3] = 255; }
+  }
+  ctx.putImageData(out, 0, 0);
+  const name = 'SpCam3d-piece-' + new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.png';
+  const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
+  if (window.SpCamNative && window.SpCamNative.shareFile) {
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    window.SpCamNative.shareFile(name, bytesToB64(buf), 'image/png'); return;
+  }
+  const file = new File([blob], name, { type: 'image/png' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  toast('تم حفظ صورة القطعة المنقاة PNG ✅');
 }
 function segPointer(ev) {
   const cv = $('seg-canvas'), r = cv.getBoundingClientRect();
@@ -279,10 +420,23 @@ $('seg-canvas').addEventListener('pointerdown', async ev => {
   if (!img) return;
   const { x, y } = segPointer(ev);
   if (tool === 'tap') {
-    toast('جارٍ فصل العنصر الذي لمسته…');
-    mask = await segmentImage(img, { x, y });
+    const pt = { x: x / img.w, y: y / img.h };
+    const near = posPoints.findIndex(q => Math.hypot(q.x - pt.x, q.y - pt.y) < 0.045);
+    pushHistory();
+    if (near >= 0) { posPoints.splice(near, 1); toast('أُزيل الجزء ' + (near + 1)); }
+    else { posPoints.push(pt); toast('أُضيف جزء ' + posPoints.length + ' — جارٍ الفصل…'); }
+    if (posPoints.length) await resegment(); else drawSeg();
+  } else if (tool === 'remove') {
+    pushHistory();
+    const pt = { x: x / img.w, y: y / img.h };
+    negPoints.push(pt);
+    // remove the component touched, then resegment with the negative point
+    const { label, comps } = E.components(mask, img.w, img.h);
+    const id = label[y * img.w + x];
+    if (id >= 0) for (let p = 0; p < img.w * img.h; p++) if (label[p] === id) mask[p] = 0;
     drawSeg();
-  } else { brushing = true; brushAt(x, y); }
+    if (posPoints.length) await resegment();
+  } else { pushHistory(); brushing = true; brushAt(x, y); }
 });
 $('seg-canvas').addEventListener('pointermove', ev => { if (brushing) { const { x, y } = segPointer(ev); brushAt(x, y); } });
 addEventListener('pointerup', () => brushing = false);
@@ -297,10 +451,25 @@ function brushAt(x, y) {
 }
 function setTool(t) {
   tool = t;
-  for (const [id, name] of [['tool-tap', 'tap'], ['tool-add', 'add'], ['tool-erase', 'erase']])
+  for (const [id, name] of [['tool-tap', 'tap'], ['tool-remove', 'remove'], ['tool-add', 'add'], ['tool-erase', 'erase']])
     $(id).classList.toggle('on', name === t);
 }
 $('tool-tap').onclick = () => setTool('tap');
+$('tool-remove').onclick = () => setTool('remove');
+$('btn-undo').onclick = () => {
+  const prev = segHistory.pop();
+  if (!prev) return toast('لا شيء للتراجع عنه');
+  mask = prev.mask; posPoints = prev.pos; negPoints = prev.neg;
+  segQuality = E.maskQuality(mask, img.rgba, img.w, img.h, { hand: handMask, points: posPoints });
+  drawSeg(); toast('تم التراجع ↩️');
+};
+$('btn-reanalyze').onclick = async () => {
+  if (!img) return;
+  pushHistory(); posPoints = []; negPoints = []; img._salient = null; img._samEmb = null;
+  await resegment();
+};
+$('btn-piece-bg').onclick = () => { pieceWhite = !pieceWhite; drawPiece(); };
+$('btn-save-png').onclick = savePiecePng;
 $('tool-add').onclick = () => setTool('add');
 $('tool-erase').onclick = () => setTool('erase');
 setTool('tap');
@@ -428,10 +597,68 @@ $('btn-camera').onclick = async () => {
   extraMode = false; $('file-cam').click();
 };
 $('file-cam').onchange = e => { if (e.target.files[0]) onPhoto(e.target.files[0], false); e.target.value = ''; };
-$('btn-shoot').onclick = () => {
-  const v = $('cam'), cv = document.createElement('canvas');
+/* ---------- flash (v1.1.0): on / auto / off, saved choice ---------- */
+function flashLabel() {
+  const names = { on: '⚡ الفلاش: يعمل عند التصوير', auto: '⚡ الفلاش: تلقائي عند الظلام', off: '⚡ الفلاش: إيقاف' };
+  $('btn-flash').textContent = names[settings.flash] || names.on;
+}
+$('btn-flash').onclick = () => {
+  settings.flash = settings.flash === 'on' ? 'auto' : settings.flash === 'auto' ? 'off' : 'on';
+  saveSettings(); flashLabel();
+  toast(settings.flash === 'off' ? 'الفلاش متوقف' : 'سيعمل الفلاش عند التصوير ⚡');
+};
+flashLabel();
+function frameBrightness(v) {
+  try {
+    const cv = document.createElement('canvas'); cv.width = 32; cv.height = 32;
+    const ctx = cv.getContext('2d'); ctx.drawImage(v, 0, 0, 32, 32);
+    const d = ctx.getImageData(0, 0, 32, 32).data;
+    let sum = 0;
+    for (let i = 0; i < d.length; i += 4) sum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    return sum / (d.length / 4);
+  } catch (e) { return 128; }
+}
+async function setTorch(on) {
+  // Android native torch first (CameraManager), then getUserMedia constraint
+  if (window.SpCamNative && window.SpCamNative.setTorch) {
+    try { if (window.SpCamNative.setTorch(on)) return true; } catch (e) { /* fall through */ }
+  }
+  try {
+    const track = camStream && camStream.getVideoTracks()[0];
+    const caps = track && track.getCapabilities ? track.getCapabilities() : {};
+    if (track && caps.torch) {
+      await track.applyConstraints({ advanced: [{ torch: on }] });
+      return true;
+    }
+  } catch (e) { /* unsupported */ }
+  return false;
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+$('btn-shoot').onclick = async () => {
+  const v = $('cam');
+  const wantFlash = settings.flash === 'on' ||
+    (settings.flash === 'auto' && frameBrightness(v) < 85);
+  let torchOn = false;
+  if (wantFlash) {
+    torchOn = await setTorch(true);
+    if (torchOn) await sleep(450); // let exposure settle under flash
+    else {
+      // honest fallback: white screen light at capture moment
+      $('flash-note').textContent = 'متصفح هذا الجهاز لا يدعم فلاش الكاميرا مباشرة — أضاءت الشاشة بيضاء لحظة الالتقاط بديلاً.';
+      const ov = $('flash-overlay'); ov.style.display = 'block';
+      await sleep(350);
+      const cv0 = document.createElement('canvas');
+      cv0.width = v.videoWidth; cv0.height = v.videoHeight;
+      cv0.getContext('2d').drawImage(v, 0, 0);
+      ov.style.display = 'none'; stopCam();
+      cv0.toBlob(b => onPhoto(b, false), 'image/jpeg', 0.92);
+      return;
+    }
+  }
+  const cv = document.createElement('canvas');
   cv.width = v.videoWidth; cv.height = v.videoHeight;
   cv.getContext('2d').drawImage(v, 0, 0);
+  if (torchOn) await setTorch(false);
   stopCam();
   cv.toBlob(b => onPhoto(b, false), 'image/jpeg', 0.92);
 };
