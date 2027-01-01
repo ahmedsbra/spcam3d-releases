@@ -24,6 +24,7 @@ let mask = null;         // Uint8Array
 let extraDepths = [];    // depth maps from extra photos (same size as main after resize)
 let extraPhotos = [];    // v1.6.0 saved angle photos [{blob, angleDeg}] in the project
 let pendingAngleDeg = null;
+let orbitVideoBlob = null, lastVideoFile = null; // v1.7.1 saved for retry
 let mesh = null;
 let tool = 'tap';
 let posPoints = [], negPoints = [], segHistory = [];
@@ -86,6 +87,7 @@ async function saveProjectNow(stage) {
     mask: mask ? Uint8Array.from(mask) : null,
     posPoints: posPoints.map(q => ({ ...q })), negPoints: negPoints.map(q => ({ ...q })),
     extraPhotos: extraPhotos.map(e => ({ blob: e.blob, angleDeg: e.angleDeg, golden: !!e.golden })),
+    videoBlob: orbitVideoBlob || null,
     settings: { ...settings },
     meshStats: mesh ? mesh.stats : null
   };
@@ -99,6 +101,7 @@ function autosave(stage) {
   }, 350);
 }
 async function openProject(p, target) {
+  if (!p.photoBlob && p.videoBlob) { toast('مشروع فيديو محفوظ — أعيد استخراج إطاراته الآن'); return onOrbitVideo(p.videoBlob); }
   const loaded = await loadImageSource(p.photoBlob);
   img = loaded; extraDepths = []; extraPhotos = (p.extraPhotos || []).filter(e => e && e.blob);
   segHistory = []; handMask = null; handLandmarks = null;
@@ -1105,49 +1108,140 @@ async function onMultiPhotos(files) {
   show('scr-seg'); drawSeg();
   toast('اكتملت الزوايا (' + list.length + ') وحُفظت في مشروعك ✅ اضغط «حوّل إلى مجسّم 3D»');
 }
-function seekVideo(video, t) {
+/* v1.7.1: Safari seek on iPhone MOV often never fires 'seeked'
+   (Ahmed: «تعذر تحليل الفيديو: video seek timeout» stuck at 0%).
+   No seek at all: play the video muted inline and capture frames
+   WHILE it plays (requestVideoFrameCallback when available, else
+   timeupdate/rAF polling). MOV duration may be Infinity/NaN in
+   Safari — then progress is by captured frames and the real end
+   is the 'ended' event. If playback itself fails, fall back to
+   Ahmed's PC server frame extraction, then an Arabic retry box;
+   the video is saved in the project first, never stuck at 0%. */
+function captureWhilePlaying(video, file) {
   return new Promise((resolve, reject) => {
-    const to = setTimeout(() => reject(new Error('video seek timeout')), 8000);
-    video.onseeked = () => { clearTimeout(to); resolve(); };
-    video.onerror = () => { clearTimeout(to); reject(new Error('video error')); };
-    video.currentTime = t;
+    const CANDS = 24, cands = [];
+    let w = 0, h = 0, cv = null, ctx = null, nextAt = 0, done = false;
+    const t0 = Date.now();
+    const finish = err => { if (done) return; done = true; clearInterval(watch);
+      try { video.pause(); } catch (e) {}
+      if (err && cands.length < 4) reject(err); else resolve(cands); };
+    const watch = setInterval(() => { // progress + hard timeout, never 0% forever
+      const el = (Date.now() - t0) / 1000;
+      const dur = video.duration;
+      const pct = isFinite(dur) && dur > 0 ? Math.min(96, Math.round(video.currentTime / dur * 100))
+        : Math.min(96, Math.round(cands.length / CANDS * 100));
+      segStatus('جارٍ تشغيل الفيديو والتقاط إطارات واضحة منه… ' + Math.max(pct, cands.length ? 4 : 1) + '% (' + cands.length + ' إطار)', Math.max(pct, 2));
+      if (el > 90) finish(new Error('طال تشغيل الفيديو دون اكتمال الالتقاط'));
+      if (video.ended) finish(null);
+    }, 400);
+    const grab = async () => {
+      if (done || !video.videoWidth) return;
+      const t = video.currentTime || 0;
+      const dur = video.duration;
+      const step = isFinite(dur) && dur > 1 ? dur / CANDS : 0.35;
+      if (t < nextAt && cands.length) return;
+      nextAt = t + step;
+      if (!cv) {
+        const maxDim = IS_IOS ? 384 : 512;
+        const sc = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+        w = Math.max(2, Math.round(video.videoWidth * sc)); h = Math.max(2, Math.round(video.videoHeight * sc));
+        cv = document.createElement('canvas'); cv.width = w; cv.height = h; ctx = cv.getContext('2d');
+      }
+      try {
+        ctx.drawImage(video, 0, 0, w, h);
+        const rgba = ctx.getImageData(0, 0, w, h).data;
+        const blob = await canvasBlob(cv, 'image/jpeg', 0.88);
+        if (blob) cands.push({ t, sharp: E.frameSharpness(rgba, w, h), blob });
+      } catch (e) { /* one bad frame never kills the orbit */ }
+      if (cands.length >= CANDS) finish(null);
+    };
+    video.onended = () => finish(null);
+    video.onerror = () => finish(new Error('تعذّر تشغيل هذا الفيديو على الهاتف'));
+    if (video.requestVideoFrameCallback) {
+      const loop = () => { grab(); if (!done) video.requestVideoFrameCallback(loop); };
+      video.requestVideoFrameCallback(loop);
+    } else {
+      video.ontimeupdate = grab;
+      const raf = () => { grab(); if (!done) requestAnimationFrame(raf); };
+      requestAnimationFrame(raf);
+    }
+    video.muted = true; video.playsInline = true;
+    try { video.playbackRate = 1.5; } catch (e) {}
+    const pr = video.play();
+    if (pr && pr.catch) pr.catch(() => finish(new Error('منع المتصفح تشغيل الفيديو تلقائياً')));
   });
 }
-async function onOrbitVideo(file) {
+async function framesFromServer(file) {
+  // Fallback: Ahmed's own PC extracts frames (free). Raw upload.
+  if (file.size > 120 * 1024 * 1024) throw new Error('الفيديو كبير جداً للرفع إلى كمبيوترك');
+  segStatus('تعذّر الالتقاط على الهاتف — أرفع الفيديو لكمبيوترك لاستخراج إطاراته مجاناً…', 10);
+  const r = await fetch(SERVER_URL + '/api/video-frames', { method: 'POST',
+    headers: { 'Content-Type': file.type || 'video/quicktime', 'X-Spcam-Token': serverToken }, body: file });
+  if (!r.ok) throw new Error('خادم كمبيوترك لا يستخرج إطارات الفيديو بعد (حدّثه ثم أعد المحاولة)');
+  const j = await r.json();
+  const cands = [];
+  for (const f of (j.frames || [])) {
+    const blob = await (await fetch('data:image/jpeg;base64,' + f.jpg)).blob();
+    cands.push({ t: f.t, sharp: f.sharp || 1, blob });
+  }
+  if (cands.length < 4) throw new Error('لم يستخرج الكمبيوتر إطارات كافية');
+  return cands;
+}
+function videoErrorBox(msg) {
+  let box = $('video-error');
+  if (!box) {
+    box = document.createElement('div'); box.id = 'video-error';
+    box.style.cssText = 'background:#7f1d1d;border-radius:12px;padding:12px;margin:10px 0';
+    box.innerHTML = '<b id="video-error-text"></b><div class="seg-tools" style="margin-top:8px">' +
+      '<button class="chip" id="btn-video-retry">🔁 إعادة محاولة تحليل الفيديو</button>' +
+      '<button class="chip" id="btn-video-server">🖥️ استخراج الإطارات على كمبيوتري</button></div>';
+    $('seg-status').parentNode.insertBefore(box, $('seg-status').nextSibling);
+    $('btn-video-retry').onclick = () => { box.style.display = 'none'; if (lastVideoFile) onOrbitVideo(lastVideoFile); };
+    $('btn-video-server').onclick = () => { box.style.display = 'none'; if (lastVideoFile) onOrbitVideo(lastVideoFile, true); };
+  }
+  $('video-error-text').textContent = '⚠️ ' + msg + ' — فيديوك محفوظ في مشاريعك ولن يضيع.';
+  box.style.display = 'block';
+}
+async function onOrbitVideo(file, forceServer) {
+  lastVideoFile = file; orbitVideoBlob = file;
+  show('scr-seg');
+  segStatus('حُفظ فيديوك في مشاريعك فوراً ✅ جارٍ تجهيز استخراج الإطارات…', 2);
+  // Save the video itself first: a failure/crash never loses it.
+  try {
+    if (!currentProjectId) { currentProjectId = 'p' + Date.now(); currentProjectName = 'فيديو قطعة ' + new Date().toLocaleString('ar'); }
+    const prev = (await idbAll() || []).find(p => p.id === currentProjectId);
+    await idbPut(Object.assign(prev || { id: currentProjectId, name: currentProjectName, created: currentProjectId,
+      stage: 'video', thumb: '', photoBlob: null, mask: null, posPoints: [], negPoints: [], extraPhotos: [], settings: { ...settings } },
+      { updated: Date.now(), videoBlob: file }));
+    localStorage.setItem('spcam3d-last-project', currentProjectId);
+  } catch (e) { /* extraction still proceeds */ }
   const url = URL.createObjectURL(file);
   const video = document.createElement('video');
   video.muted = true; video.playsInline = true; video.preload = 'auto'; video.src = url;
+  video.style.cssText = 'position:fixed;width:2px;height:2px;opacity:0.01;pointer-events:none';
+  document.body.appendChild(video);
   try {
-    await new Promise((resolve, reject) => {
-      const to = setTimeout(() => reject(new Error('تعذّر فتح الفيديو')), 15000);
-      video.onloadedmetadata = () => { clearTimeout(to); resolve(); };
-      video.onerror = () => { clearTimeout(to); reject(new Error('تعذّر فتح الفيديو')); };
-    });
-    const dur = video.duration;
-    if (!isFinite(dur) || dur < 1) throw new Error('فيديو قصير جداً — صوّر دورة كاملة حول القطعة');
-    const maxDim = IS_IOS ? 384 : 512;
-    const sc = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
-    const w = Math.max(2, Math.round(video.videoWidth * sc)), h = Math.max(2, Math.round(video.videoHeight * sc));
-    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
-    const ctx = cv.getContext('2d');
-    const CANDS = 24, cands = [];
-    show('scr-seg');
-    for (let i = 0; i < CANDS; i++) {
-      const t = dur * (0.04 + 0.92 * i / (CANDS - 1));
-      segStatus('جارٍ استخراج إطارات واضحة من الفيديو الدائري… ' + Math.round(i / CANDS * 100) + '%');
-      await seekVideo(video, t);
-      ctx.drawImage(video, 0, 0, w, h);
-      const rgba = ctx.getImageData(0, 0, w, h).data;
-      const blob = await canvasBlob(cv, 'image/jpeg', 0.88);
-      cands.push({ t, sharp: E.frameSharpness(rgba, w, h), blob });
-      await new Promise(r => setTimeout(r, 0)); // let Safari reclaim
+    let cands;
+    if (forceServer) cands = await framesFromServer(file);
+    else {
+      try {
+        await new Promise((resolve, reject) => {
+          const to = setTimeout(() => reject(new Error('تعذّر فتح الفيديو')), 15000);
+          video.onloadedmetadata = () => { clearTimeout(to); resolve(); };
+          video.onerror = () => { clearTimeout(to); reject(new Error('تعذّر فتح الفيديو')); };
+        });
+        cands = await captureWhilePlaying(video, file);
+      } catch (e1) {
+        try { cands = await framesFromServer(file); }
+        catch (e2) { throw new Error('تعذّر تحليل الفيديو على الهاتف (' + e1.message + ') وعلى الكمبيوتر (' + e2.message + ')'); }
+      }
     }
+    const dur = cands.length ? Math.max(...cands.map(c => c.t)) + 0.5 : 0;
     const views = E.selectOrbitFrames(cands, IS_IOS ? 6 : 8);
-    if (views.length < 2) throw new Error('لم أجد إطارات واضحة كافية — صوّر ببطء وإضاءة جيدة');
-    // main view: sharpest frame in the middle half of the orbit
+    if (views.length < 2) throw new Error('لم أجد إطارات واضحة كافية — صوّر ببطء وإضاءة جيدة ثم أعد المحاولة');
     const mid = views.filter(v => v.t > dur * 0.25 && v.t < dur * 0.75);
     const main = (mid.length ? mid : views).reduce((a, b) => b.sharp > a.sharp ? b : a);
-    segStatus('اختُيرت ' + views.length + ' زاوية واضحة من الفيديو ✅ جارٍ فصل القطعة وبناء العمق والظهر…');
+    segStatus('اختُيرت ' + views.length + ' زاوية واضحة من الفيديو ✅ جارٍ فصل القطعة وبناء العمق والظهر…', 55);
     await onPhoto(main.blob, false);
     if (!img) return;
     for (const v of views) {
@@ -1156,13 +1250,15 @@ async function onOrbitVideo(file) {
       segStatus('جارٍ تحليل زاوية ' + pendingAngleDeg + '° من الفيديو وحفظها في مشروعك…');
       await onPhoto(v.blob, true);
     }
+    orbitVideoBlob = file; autosave('seg');
     show('scr-seg'); drawSeg();
     toast('بُنيت الزوايا من الفيديو (' + views.length + ') وحُفظت في مشروعك ✅ اضغط «حوّل إلى مجسّم 3D»');
   } catch (err) {
-    toast('تعذّر تحليل الفيديو: ' + err.message);
+    segStatus('تعذّر تحليل الفيديو — فيديوك محفوظ، جرّب إعادة المحاولة أو الاستخراج على كمبيوترك.', 0);
+    videoErrorBox(err.message);
   } finally {
     video.removeAttribute('src'); try { video.load(); } catch (e) {}
-    URL.revokeObjectURL(url);
+    video.remove(); URL.revokeObjectURL(url);
   }
 }
 const _btnVideo = $('btn-video'); if (_btnVideo) _btnVideo.onclick = () => $('file-video').click();
