@@ -378,7 +378,7 @@ async function samCandidates(image, points, negatives) {
   all.masks.forEach((m, k) => out.push({ mask: m, iou: all.scores[k] }));
   if (points.length > 1 && (!IS_IOS || samPerPoint)) {
     const perPoint = [];
-    for (const pt of points.slice(0, IS_IOS ? 3 : 6)) {
+    for (const pt of points.slice(0, 6)) { // v1.2.1: every point, decoder is cheap
       try {
         const r = await run([pt], negatives);
         let bk = 0; r.scores.forEach((v, k) => { if (v > r.scores[bk]) bk = k; });
@@ -394,12 +394,22 @@ async function samCandidates(image, points, negatives) {
 function pickBestCandidate(cands, image, points) {
   let best = null;
   for (const c of cands) {
+    // v1.2.1: negatives on any detached ceiling/background block in the
+    // raw mask, for the automatic retry
+    const bgNeg = E.backgroundNegatives(c.mask, image.w, image.h, points, image._salient);
     const refined = E.refineMask(c.mask, image.rgba, image.w, image.h, { hand: handMask, points });
     const q = E.maskQuality(refined, image.rgba, image.w, image.h,
       { hand: handMask, points, iou: c.iou });
-    if (!best || q.score > best.q.score) best = { mask: refined, q };
+    if (!best || q.score > best.q.score) best = { mask: refined, q, bgNeg };
   }
   return best;
+}
+function mergeNegatives(base, extra, points) {
+  const out = [...(base || [])];
+  for (const q of extra || [])
+    if (points.every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.08) &&
+        out.every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.05)) out.push(q);
+  return out.slice(0, 10);
 }
 let lastSegMs = 0;
 async function segmentImage(image, seed) {
@@ -433,9 +443,13 @@ async function segmentImage(image, seed) {
     segStatus('جارٍ تحديد القطعة بأجزائها (' + posPoints.length + ' نقطة)…');
     let best = pickBestCandidate(
       await samCandidates(image, posPoints, negPoints), image, posPoints);
-    if (!best || !best.q.ok) {
-      // retry: salient-minus-skin/hand candidate + GrabCut per point, merged
+    if (!best || !best.q.ok || (best.bgNeg && best.bgNeg.length)) {
+      // v1.2.1 retry: explicit negatives on ceiling/background blocks,
+      // positive points on the piece only, per-point masks for all points
       samPerPoint = true; segStatus('النتيجة الأولى غير دقيقة، أعيد المحاولة بطريقة أخرى…');
+      negPoints = mergeNegatives(negPoints,
+        (best && best.bgNeg) || E.backgroundNegatives(best && best.mask, image.w, image.h, posPoints, image._salient),
+        posPoints);
       const cand = E.candidatePointsV2(image.rgba, image._salient, image.w, image.h, handMask);
       const retryPts = [...posPoints];
       for (const q of cand.points)
@@ -445,7 +459,7 @@ async function segmentImage(image, seed) {
       if (retry && (!best || retry.q.score > best.q.score)) { best = retry; posPoints = retryPts.slice(0, 6); }
       const grab = E.mergeMasks(posPoints.map(pt =>
         E.segment(image.rgba, image.w, image.h, { x: pt.x * image.w, y: pt.y * image.h })), image.w, image.h);
-      const grabRefined = E.refineMask(grab, image.rgba, image.w, image.h, { hand: handMask });
+      const grabRefined = E.refineMask(grab, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
       const grabQ = E.maskQuality(grabRefined, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
       if (!best || grabQ.score > best.q.score) best = { mask: grabRefined, q: grabQ };
     }
@@ -456,7 +470,7 @@ async function segmentImage(image, seed) {
     const pts = posPoints.length ? posPoints : [{ x: 0.5, y: 0.5 }];
     const m = E.mergeMasks(pts.map(pt =>
       E.segment(image.rgba, image.w, image.h, { x: pt.x * image.w, y: pt.y * image.h })), image.w, image.h);
-    const refined = E.refineMask(m, image.rgba, image.w, image.h, { hand: handMask });
+    const refined = E.refineMask(m, image.rgba, image.w, image.h, { hand: handMask, points: pts });
     segQuality = E.maskQuality(refined, image.rgba, image.w, image.h, { hand: handMask, points: pts });
     lastSegMs = Math.round(performance.now() - _t0);
     return refined;

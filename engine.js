@@ -539,15 +539,20 @@ function components(mask, w, h) {
     if (!mask[s] || label[s] >= 0) continue;
     const id = comps.length, stack = [s]; label[s] = id;
     let size = 0, sx = 0, sy = 0;
+    let minX = w, minY = h, maxX = -1, maxY = -1, borderN = 0, topN = 0;
     while (stack.length) {
       const p = stack.pop(), x = p % w, y = (p / w) | 0;
       size++; sx += x; sy += y;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) borderN++;
+      if (y <= 2) topN++;
       if (x > 0 && mask[p - 1] && label[p - 1] < 0) { label[p - 1] = id; stack.push(p - 1); }
       if (x < w - 1 && mask[p + 1] && label[p + 1] < 0) { label[p + 1] = id; stack.push(p + 1); }
       if (y > 0 && mask[p - w] && label[p - w] < 0) { label[p - w] = id; stack.push(p - w); }
       if (y < h - 1 && mask[p + w] && label[p + w] < 0) { label[p + w] = id; stack.push(p + w); }
     }
-    comps.push({ id, size, cx: sx / size, cy: sy / size });
+    comps.push({ id, size, cx: sx / size, cy: sy / size, minX, minY, maxX, maxY, borderN, topN });
   }
   return { label, comps };
 }
@@ -736,6 +741,95 @@ function maskStats(mask, w, h) {
     solidity: bbox ? area / bbox : 0, comps: comps.length,
     largestFrac: area ? largest / area : 0, borderFrac: area ? border / area : 0 };
 }
+
+/* ---------- v1.2.1: detached background blocks never survive ----------
+   Ahmed's mask included the ceiling/background at the top as a large
+   separate block while the piece itself was incomplete. A component that
+   contains no positive point and is not connected to the piece is
+   background, however large it is (the old island drop kept anything
+   >2% of the mask). Small interior fragments close to a pointed piece
+   component are kept (a part split by a finger), but a border-touching
+   or far-away no-point block is always dropped. */
+function compHasPoint(label, c, w, h, points) {
+  const r = 2; // exact-ish: a point just below a ceiling block must not claim it (Ahmed v1.2.1)
+  for (const pt of points || []) {
+    const px = Math.min(w - 1, Math.floor(pt.x * w)), py = Math.min(h - 1, Math.floor(pt.y * h));
+    // a point on the piece just under a wide ceiling block sits on the
+    // block's bottom fringe — it does not claim the block
+    if (c.minY < 0.10 * h && (c.maxX - c.minX) > 0.45 * w &&
+        c.size > 0.04 * w * h && py > c.minY + 0.70 * (c.maxY - c.minY)) continue;
+    for (let y = Math.max(0, py - r); y <= Math.min(h - 1, py + r); y++)
+      for (let x = Math.max(0, px - r); x <= Math.min(w - 1, px + r); x++)
+        if (label[y * w + x] === c.id) return true;
+  }
+  return false;
+}
+function detachedInfo(mask, w, h, points) {
+  const { label, comps } = components(mask, w, h);
+  const total = comps.reduce((s2, c) => s2 + c.size, 0);
+  const pointed = comps.filter(c => compHasPoint(label, c, w, h, points));
+  const anchor = pointed.length ? pointed
+    : comps.length ? [comps.reduce((a, b) => b.size > a.size ? b : a)] : [];
+  const anchorArea = anchor.reduce((s2, c) => s2 + c.size, 0);
+  const keep = new Set(), dropped = [];
+  for (const c of comps) {
+    if (anchor.includes(c)) { keep.add(c.id); continue; }
+    const nearAnchor = anchor.some(a =>
+      Math.hypot(c.cx - a.cx, c.cy - a.cy) < 0.20 * Math.hypot(w, h));
+    const borderBlock = c.borderN > 0.01 * c.size || c.topN > 0 ||
+      c.minY < 0.04 * h || c.minX < 0.02 * w || c.maxX > 0.98 * w ||
+      (c.minY < 0.10 * h && (c.maxX - c.minX) > 0.45 * w); // ceiling block inset from top
+    // keep only a small interior fragment hugging the pointed piece
+    if (!borderBlock && nearAnchor && c.size < 0.35 * Math.max(anchorArea, 1) &&
+        c.size < 0.04 * w * h) keep.add(c.id);
+    else dropped.push(c);
+  }
+  return { label, comps, keep, dropped, total };
+}
+function dropDetachedComponents(mask, w, h, points) {
+  if (!mask || !points || !points.length) {
+    // no points: still drop a border block separate from the largest comp
+    if (!mask) return mask;
+  }
+  const info = detachedInfo(mask, w, h, points || []);
+  if (!info.dropped.length || !info.keep.size) return mask;
+  const out = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) out[p] = info.keep.has(info.label[p]) ? 1 : 0;
+  return out;
+}
+/* Negative prompt points on detached background blocks (their deepest
+   pixel) plus low-salient border/ceiling samples far from the piece, so
+   the automatic retry tells SAM explicitly: not the ceiling/background. */
+function backgroundNegatives(mask, w, h, points, salient) {
+  const negs = [];
+  const far = q => (points || []).every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.10) &&
+    negs.every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.08);
+  if (mask) {
+    const info = detachedInfo(mask, w, h, points || []);
+    const dist = distanceTransform(mask, w, h);
+    for (const c of info.dropped.sort((a, b) => b.size - a.size).slice(0, 3)) {
+      if (c.size < 0.004 * w * h) continue;
+      let best = null, bd = -1;
+      for (let y = c.minY; y <= c.maxY; y++) for (let x = c.minX; x <= c.maxX; x++) {
+        const p = y * w + x;
+        if (info.label[p] === c.id && dist[p] > bd) { bd = dist[p]; best = { x: x / w, y: y / h }; }
+      }
+      if (best && far(best)) negs.push(best);
+    }
+  }
+  // ceiling / border background: low-salient samples along the top strip
+  // and corners, far from every positive point
+  const scale = salient instanceof Uint8Array ? 1 / 255 : 1;
+  const spots = [{x:.5,y:.03},{x:.15,y:.03},{x:.85,y:.03},{x:.03,y:.5},{x:.97,y:.5},
+    {x:.03,y:.97},{x:.97,y:.97},{x:.5,y:.97}];
+  for (const q of spots) {
+    if (!far(q)) continue;
+    if (salient && salient[Math.floor(q.y * h) * w + Math.floor(q.x * w)] * scale > 0.45) continue;
+    negs.push(q);
+    if (negs.length >= 6) break;
+  }
+  return negs.slice(0, 6);
+}
 /* Quality gate: a tiny dark fragment or a hand-filled blob must not pass. */
 function maskQuality(mask, rgba, w, h, opts) {
   opts = opts || {};
@@ -761,14 +855,21 @@ function maskQuality(mask, rgba, w, h, opts) {
   if (contains < 0.6) reasons.push('misses-points');
   if (st.solidity < 0.20) reasons.push('distorted');
   if (st.borderFrac > 0.35 && st.cov > 0.20) reasons.push('border-swallow');
+  // v1.2.1: a large separate no-point block (ceiling/background) is never OK
+  let detachedFrac = 0;
+  if (pts.length) {
+    const info = detachedInfo(mask, w, h, pts);
+    detachedFrac = st.area ? info.dropped.reduce((s2, c) => s2 + c.size, 0) / st.area : 0;
+    if (detachedFrac > 0.08) reasons.push('detached-bg');
+  }
   let score = 1 - Math.abs(Math.log(Math.max(st.cov, 1e-4) / 0.16)) * 0.35
     - 2.2 * handFrac - 1.1 * skinFrac + 0.35 * contains
     + 0.25 * st.largestFrac + 0.2 * Math.min(st.solidity * 2, 1)
-    - 0.4 * st.borderFrac - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
+    - 0.4 * st.borderFrac - 1.2 * detachedFrac - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
   if (opts.iou != null) score += 0.5 * opts.iou;
   return { ok: reasons.length === 0, reasons, score, cov: st.cov, skinFrac,
     handFrac, contains, solidity: st.solidity, comps: st.comps,
-    largestFrac: st.largestFrac, area: st.area };
+    largestFrac: st.largestFrac, area: st.area, detachedFrac };
 }
 /* ---------- v1.1.1: fingers/skin never inside the piece ----------
    Ahmed saw finger parts inside the lighter/tool masks. Skin is now
@@ -895,6 +996,14 @@ function removeFingers(mask, rgba, w, h, opts) {
   const scale = Math.min(w, h);
   let m = subtractDilated(mask, opts.hand, w, h, Math.max(2, Math.round(scale / 120)));
   const broad = skinMask(rgba, w, h);
+  // v1.2.1: brown/grey metal around a positive point is piece, not a
+  // finger — protect a disk around each point from skin dropping
+  for (const pt of opts.points || []) {
+    const px = pt.x * w, py = pt.y * h, rr = Math.max(10, scale * 0.07);
+    for (let y = Math.max(0, Math.floor(py - rr)); y <= Math.min(h - 1, py + rr); y++)
+      for (let x = Math.max(0, Math.floor(px - rr)); x <= Math.min(w - 1, px + rr); x++)
+        if (Math.hypot(x - px, y - py) < rr) broad[y * w + x] = 0;
+  }
   m = dropBoundarySkin(m, broad, w, h);
   m = dropBoundarySkin(m, broad, w, h);
   // silhouette completion: a wide closing bridges the gap a dropped
@@ -956,8 +1065,12 @@ function inpaintSkin(rgba, mask, w, h) {
 function refineMask(mask, rgba, w, h, opts) {
   opts = opts || {};
   const skin = opts.skin || strictSkinMask(rgba, w, h);
+  // v1.2.1: detached ceiling/background block out FIRST, before any
+  // closing can bridge it to the piece
+  mask = dropDetachedComponents(mask, w, h, opts.points);
   // v1.1.1: fingers/skin out first, always (dilated hand + dilated skin)
   let m = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
+  m = dropDetachedComponents(m, w, h, opts.points);
   const it = Math.max(1, Math.round(Math.min(w, h) / 300));
   m = morphIter(m, w, h, 'open', it);
   // drop islands
@@ -1048,6 +1161,8 @@ function refineMask(mask, rgba, w, h, opts) {
   }
   // v1.1.1 final guarantee: no protruding finger/skin survives refinement
   m = removeFingers(m, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
+  // v1.2.1 final guarantee: no detached background block survives either
+  m = dropDetachedComponents(m, w, h, opts.points);
   return m;
 }
 /* Auto multi-part prompts: salient minus skin minus hand, distance peaks
@@ -1067,7 +1182,9 @@ function candidatePointsV2(rgba, salient, w, h, hand) {
   }
   cand = morphIter(cand, w, h, 'open', Math.max(1, Math.round(Math.min(w, h) / 260)));
   const { label, comps } = components(cand, w, h);
-  const usable = comps.filter(c => c.size > 0.0015 * w * h &&
+  const isBgBlock = c => (c.minY < 0.04 * h && (c.maxX - c.minX) > 0.45 * w) ||
+    (c.borderN > 0.03 * c.size && c.size > 0.06 * w * h);
+  const usable = comps.filter(c => c.size > 0.0015 * w * h && !isBgBlock(c) &&
       Math.hypot(c.cx / w - 0.5, c.cy / h - 0.5) < 0.52)
     .map(c => ({ ...c, rank: c.size * (1.25 - Math.hypot(c.cx / w - 0.5, c.cy / h - 0.5)) }))
     .sort((a, b) => b.rank - a.rank).slice(0, 3);
@@ -1112,10 +1229,21 @@ function candidatePointsV2(rgba, salient, w, h, hand) {
     if (points.every(pt => Math.hypot(c.x - pt.x, c.y - pt.y) > 0.2) &&
         salient[Math.floor(c.y * h) * w + Math.floor(c.x * w)] * scale < 0.4)
       negatives.push(c);
-  return { points: points.slice(0, 4), negatives: negatives.slice(0, 6), candidate, skin };
+  // v1.2.1: explicit negatives on ceiling/background blocks and the
+  // low-salient top strip, so SAM is told "not the ceiling"
+  for (const c of comps.filter(isBgBlock).sort((a, b) => b.size - a.size).slice(0, 2)) {
+    const q = { x: c.cx / w, y: c.cy / h };
+    if (points.every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.12) &&
+        negatives.every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.08))
+      negatives.push(q);
+  }
+  for (const q of backgroundNegatives(null, w, h, points, salient))
+    if (negatives.every(pt => Math.hypot(q.x - pt.x, q.y - pt.y) > 0.08))
+      negatives.push(q);
+  return { points: points.slice(0, 4), negatives: negatives.slice(0, 8), candidate, skin };
 }
 
-const api = { strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
