@@ -15,7 +15,7 @@ header img{width:46px;height:46px;border-radius:12px;box-shadow:0 4px 14px #0006
 header h1{margin:0;font-size:24px;letter-spacing:.5px}
 header small{display:block;font-size:12px;opacity:.85;font-weight:400}
 main{padding:12px 14px 90px;max-width:640px;margin:auto}
-.card{background:#ffffff14;border:1px solid #ffffff2e;border-radius:18px;padding:16px;margin:12px 0;backdrop-filter:blur(6px)}
+.card{background:#ffffff14;border:1px solid #ffffff2e;border-radius:18px;padding:16px;margin:12px 0;}
 .btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:16px;margin:8px 0;border:0;border-radius:14px;background:#fff;color:#0b4fa8;font-size:17px;font-weight:700;cursor:pointer;box-shadow:0 4px 0 #083a7d,0 8px 18px #0004;transition:transform .06s,box-shadow .06s}
 .btn:active{transform:translateY(3px);box-shadow:0 1px 0 #083a7d,0 3px 8px #0004}
 .btn.alt{background:#0dcaf0;color:#04395e;box-shadow:0 4px 0 #087a94,0 8px 18px #0004}
@@ -156,11 +156,13 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v1.1.0 — للمبرمج: أحمد صبره 2027</footer>
+<footer>SpCam3d v1.1.1 — للمبرمج: أحمد صبره 2027</footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>
 <input type="file" id="file-cam" accept="image/*" capture="environment" hidden>
+<div id="boot-err" style="display:none;background:#7a1020;color:#fff;border-radius:12px;padding:14px;margin:12px;font-size:15px;line-height:1.7"></div>
+<script>window.addEventListener('error',function(e){var d=document.getElementById('boot-err');if(d&&!window.__spcamReady){d.style.display='block';d.textContent='تعذّر بدء البرنامج على هذا المتصفح. أغلق الصفحة وافتح الرابط من جديد، وإن تكرر فامسح بيانات الموقع من إعدادات Safari ثم افتحه.';}});</script>
 <script src="engine.js"></script>
 <script src="app.js"></script>
 </body>

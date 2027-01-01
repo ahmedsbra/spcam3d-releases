@@ -1,5 +1,6 @@
 /* SpCam3d app — للمبرمج: أحمد صبره 2027 */
 'use strict';
+window.__spcamReady = true;
 const $ = id => document.getElementById(id);
 const E = window.SpCamEngine;
 const settings = Object.assign(
@@ -31,7 +32,8 @@ function pushHistory() {
 
 async function loadImageSource(source) {
   const bmp = await createImageBitmap(source);
-  const scale = Math.min(1, 640 / Math.max(bmp.width, bmp.height));
+  const maxDim = /iPhone|iPad/.test(navigator.userAgent) ? 512 : 640; // Safari memory
+  const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
   const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
   const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
   const ctx = cv.getContext('2d'); ctx.drawImage(bmp, 0, 0, w, h);
@@ -227,6 +229,8 @@ async function detectHand(image) {
       new Promise((_, rej) => setTimeout(() => rej(new Error('hand timeout')), 25000))]);
     const res = landmarker.detect(image.canvas);
     const hands = (res.landmarks || []).map(hand => hand.map(pt => ({ x: pt.x, y: pt.y })));
+    try { landmarker.close(); } catch (e) {}
+    handLandmarkerPromise = null; // free its memory before SAM loads
     return hands.length ? hands : null;
   } catch (e) { console.warn('hand detection unavailable:', e); return null; }
 }
@@ -268,11 +272,13 @@ async function segmentImage(image, seed) {
   try {
     if (!image._salient) {
       segStatus('جارٍ تحليل الصورة: كشف اليد وفصل ما تحمله…');
-      const [salient, hands] = await Promise.all([
-        (useNativeSam || (window.SpCamNative && !location.protocol.startsWith('http'))
+      // v1.1.1 Safari: load models SEQUENTIALLY, never in parallel —
+      // U2Net + MediaPipe together blew iPhone Safari memory and the
+      // page crashed repeatedly. Nothing heavy loads before a photo.
+      const salient = await (useNativeSam || (window.SpCamNative && !location.protocol.startsWith('http'))
           ? salientNative(image).catch(() => salientWeb(image))
-          : salientWeb(image)),
-        detectHand(image)]);
+          : salientWeb(image));
+      const hands = await detectHand(image);
       image._salient = salient;
       handLandmarks = hands;
       handMask = hands ? E.handMaskFromLandmarks(hands, image.w, image.h) : null;
@@ -374,10 +380,11 @@ function drawPiece() {
   const ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, img.w, img.h);
   if (pieceWhite) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, img.w, img.h); }
+  const painted = E.inpaintSkin(img.rgba, mask, img.w, img.h); // no finger visible
   const out = ctx.createImageData(img.w, img.h);
   for (let p = 0; p < img.w * img.h; p++) {
     const i = p * 4;
-    if (mask[p]) { out.data[i] = img.rgba[i]; out.data[i + 1] = img.rgba[i + 1]; out.data[i + 2] = img.rgba[i + 2]; out.data[i + 3] = 255; }
+    if (mask[p]) { out.data[i] = painted[i]; out.data[i + 1] = painted[i + 1]; out.data[i + 2] = painted[i + 2]; out.data[i + 3] = 255; }
     else if (pieceWhite) { out.data[i] = out.data[i + 1] = out.data[i + 2] = 255; out.data[i + 3] = 255; }
   }
   const tmp = document.createElement('canvas'); tmp.width = img.w; tmp.height = img.h;
@@ -388,10 +395,11 @@ async function savePiecePng() {
   if (!img || !mask) return toast('افصل القطعة أولاً');
   const cv = document.createElement('canvas'); cv.width = img.w; cv.height = img.h;
   const ctx = cv.getContext('2d');
+  const painted = E.inpaintSkin(img.rgba, mask, img.w, img.h);
   const out = ctx.createImageData(img.w, img.h);
   for (let p = 0; p < img.w * img.h; p++) {
     const i = p * 4;
-    if (mask[p]) { out.data[i] = img.rgba[i]; out.data[i + 1] = img.rgba[i + 1]; out.data[i + 2] = img.rgba[i + 2]; out.data[i + 3] = 255; }
+    if (mask[p]) { out.data[i] = painted[i]; out.data[i + 1] = painted[i + 1]; out.data[i + 2] = painted[i + 2]; out.data[i + 3] = 255; }
   }
   ctx.putImageData(out, 0, 0);
   const name = 'SpCam3d-piece-' + new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.png';
@@ -795,5 +803,7 @@ const viewer = (() => {
 $('btn-reset-view').onclick = () => viewer.reset();
 $('btn-spin').onclick = () => viewer.toggleSpin();
 
+addEventListener('error', e => { try { toast('حدث خطأ بسيط — الصفحة ما زالت تعمل، تابع أو أعد تحميلها.'); } catch (_) {} });
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+  addEventListener('load', () => setTimeout(() =>
+    navigator.serviceWorker.register('sw.js').catch(() => {}), 1500));

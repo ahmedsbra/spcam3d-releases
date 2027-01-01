@@ -572,7 +572,7 @@ function fillHoles(mask, w, h) {
 /* salient: Float32Array/Uint8Array probability 0..1 (or 0..255).
    Returns {points:[{x,y} 0..1], negatives:[...], candidate:Uint8Array, skin} */
 function candidatePoints(rgba, salient, w, h) {
-  const skin = skinMask(rgba, w, h);
+  const skin = strictSkinMask(rgba, w, h);
   const scale = salient instanceof Uint8Array ? 1 / 255 : 1;
   let cand = new Uint8Array(w * h);
   for (let p = 0; p < w * h; p++) cand[p] = salient[p] * scale > 0.5 && !skin[p] ? 1 : 0;
@@ -645,7 +645,7 @@ function postProcess(mask, w, h, seed) {
 /* Choose among SAM's 3 masks: predicted IoU, penalise skin content and
    oversized coverage (hand+piece), reward containing the prompt points. */
 function chooseMask(masks, scores, rgba, w, h, points) {
-  const skin = skinMask(rgba, w, h);
+  const skin = strictSkinMask(rgba, w, h);
   let best = null;
   masks.forEach((mask, k) => {
     let area = 0, skinArea = 0;
@@ -740,7 +740,7 @@ function maskStats(mask, w, h) {
 function maskQuality(mask, rgba, w, h, opts) {
   opts = opts || {};
   const st = maskStats(mask, w, h);
-  const skin = opts.skin || skinMask(rgba, w, h);
+  const skin = opts.skin || strictSkinMask(rgba, w, h);
   let skinArea = 0, handArea = 0;
   for (let p = 0; p < w * h; p++) if (mask[p]) {
     if (skin[p]) skinArea++;
@@ -756,7 +756,7 @@ function maskQuality(mask, rgba, w, h, opts) {
   if (st.cov < 0.02) reasons.push('tiny');
   if (st.cov > 0.65) reasons.push('huge');
   if (handFrac > 0.18) reasons.push('hand');
-  if (skinFrac > 0.42) reasons.push('skin');
+  if (skinFrac > 0.30) reasons.push('skin');
   if (st.largestFrac < 0.55 && pts.length < 2) reasons.push('fragmented');
   if (contains < 0.6) reasons.push('misses-points');
   if (st.solidity < 0.12) reasons.push('distorted');
@@ -769,16 +769,193 @@ function maskQuality(mask, rgba, w, h, opts) {
     handFrac, contains, solidity: st.solidity, comps: st.comps,
     largestFrac: st.largestFrac, area: st.area };
 }
+/* ---------- v1.1.1: fingers/skin never inside the piece ----------
+   Ahmed saw finger parts inside the lighter/tool masks. Skin is now
+   subtracted ALWAYS (not only a detected hand), with a dilated margin,
+   while saturated piece colours (transparent orange/red plastic) are
+   protected by saturation/edge rules so the piece itself is not eaten.
+   A finger behind/through the piece leaves an interior hole: the hole is
+   refilled to restore the outer silhouette (for the mesh), and the piece
+   preview inpaints those skin pixels with neighbouring piece colour so no
+   finger is visible. A protruding finger is connected to the outside, so
+   it is removed and never refilled. */
+function strictSkinMask(rgba, w, h) {
+  const base = skinMask(rgba, w, h);
+  const out = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) {
+    const i = p * 4, r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+    const sat = mx === 0 ? 0 : d / mx;
+    // saturated orange/red plastic (the transparent lighter body) is piece,
+    // not skin: skin is comparatively desaturated with R>G>B in a narrow band
+    const saturatedPiece = sat > 0.52 && r > 110 && r - b > 70;
+    if (saturatedPiece) { out[p] = 0; continue; }
+    const skinTone = r > 80 && g > 35 && b > 18 && r > g && g >= b - 12 &&
+      r - b > 18 && r - b < 130 && sat > 0.07 && sat < 0.55;
+    out[p] = (base[p] && sat < 0.55) || skinTone ? 1 : 0;
+  }
+  return out;
+}
+function subtractDilated(mask, bad, w, h, iters) {
+  if (!bad) return mask;
+  const bd = dilate(bad, w, h, iters);
+  const out = Uint8Array.from(mask);
+  for (let p = 0; p < w * h; p++) if (bd[p]) out[p] = 0;
+  return out;
+}
+/* Drop connected components that are mostly skin (a finger chunk SAM
+   attached to the piece), unless a positive point sits inside them. */
+function dropSkinComponents(mask, skin, w, h, points) {
+  const { label, comps } = components(mask, w, h);
+  if (comps.length < 2) return mask;
+  const skinN = new Map();
+  for (let p = 0; p < w * h; p++) if (label[p] >= 0 && skin[p])
+    skinN.set(label[p], (skinN.get(label[p]) || 0) + 1);
+  const total = comps.reduce((s, c) => s + c.size, 0);
+  const drop = new Set();
+  for (const c of comps) {
+    const frac = (skinN.get(c.id) || 0) / c.size;
+    const hasPoint = (points || []).some(pt =>
+      label[Math.min(h - 1, Math.floor(pt.y * h)) * w +
+            Math.min(w - 1, Math.floor(pt.x * w))] === c.id);
+    if (!hasPoint && frac > 0.5 && c.size < 0.45 * total) drop.add(c.id);
+  }
+  if (!drop.size) return mask;
+  const out = Uint8Array.from(mask);
+  for (let p = 0; p < w * h; p++) if (drop.has(label[p])) out[p] = 0;
+  return out;
+}
+/* Refill only holes fully inside the piece silhouette (not touching the
+   image border and small relative to the piece): restores the outer shape
+   where a finger crossed behind/through the piece, without regrowing a
+   protruding finger. */
+function fillInteriorHoles(mask, w, h) {
+  const area = mask.reduce((s, v) => s + v, 0);
+  if (!area) return mask;
+  const inv = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) inv[p] = mask[p] ? 0 : 1;
+  const holes = components(inv, w, h);
+  const borderIds = new Set();
+  for (let x = 0; x < w; x++) { borderIds.add(holes.label[x]); borderIds.add(holes.label[(h - 1) * w + x]); }
+  for (let y = 0; y < h; y++) { borderIds.add(holes.label[y * w]); borderIds.add(holes.label[y * w + w - 1]); }
+  const out = Uint8Array.from(mask);
+  for (const c of holes.comps) {
+    if (borderIds.has(c.id)) continue;
+    if (c.size > 0.35 * area) continue;
+    for (let p = 0; p < w * h; p++) if (holes.label[p] === c.id) out[p] = 1;
+  }
+  return out;
+}
+/* Remove fingers/skin: drop broad-skin components that touch the mask
+   boundary (a protruding finger), twice, then close + fill interior holes
+   so the piece silhouette is restored where skin crossed behind it.
+   Interior skin (finger behind transparent plastic) stays in the
+   silhouette for the mesh and is hidden by inpaintSkin in the preview.
+   Saturated piece colours are protected in strictSkinMask, and the broad
+   skin test only removes boundary components, so the piece body is not
+   eaten the way a blanket skin subtraction ate it. */
+function dropBoundarySkin(mask, skin, w, h) {
+  const both = new Uint8Array(w * h);
+  let area = 0;
+  for (let p = 0; p < w * h; p++) { both[p] = mask[p] && skin[p] ? 1 : 0; if (mask[p]) area++; }
+  if (!area) return mask;
+  const { label, comps } = components(both, w, h);
+  const eroded = erode(mask, w, h, 2);
+  const drop = new Set();
+  const bndN = new Map();
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const p = y * w + x;
+    if (mask[p] && !eroded[p] && label[p] >= 0)
+      bndN.set(label[p], (bndN.get(label[p]) || 0) + 1);
+  }
+  for (const c of comps) {
+    if (c.size < 0.003 * area) continue;
+    if ((bndN.get(c.id) || 0) > 0.02 * c.size) drop.add(c.id);
+  }
+  if (!drop.size) return mask;
+  const dropMask = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) if (drop.has(label[p])) dropMask[p] = 1;
+  let m = subtractDilated(mask, dropMask, w, h, 2);
+  m = morphIter(m, w, h, 'close', 4);
+  m = fillInteriorHoles(m, w, h);
+  const fin = components(m, w, h);
+  const total = fin.comps.reduce((s, c) => s + c.size, 0);
+  const keep = new Set(fin.comps.filter(c => c.size > 0.02 * total).map(c => c.id));
+  if (keep.size && keep.size < fin.comps.length) {
+    const out = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) out[p] = keep.has(fin.label[p]) ? 1 : 0;
+    m = out;
+  }
+  return m;
+}
+function removeFingers(mask, rgba, w, h, opts) {
+  opts = opts || {};
+  const scale = Math.min(w, h);
+  let m = subtractDilated(mask, opts.hand, w, h, Math.max(2, Math.round(scale / 120)));
+  const broad = skinMask(rgba, w, h);
+  m = dropBoundarySkin(m, broad, w, h);
+  m = dropBoundarySkin(m, broad, w, h);
+  // silhouette completion: a wide closing bridges the gap a dropped
+  // finger/skin chunk left inside the piece, constrained to the original
+  // mask so a protruding finger (farther than the closing radius from the
+  // remaining body) cannot grow back
+  const closed = morphIter(m, w, h, 'close', Math.max(6, Math.round(scale / 16)));
+  const origDil = dilate(mask, w, h, 2);
+  const out = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) out[p] = closed[p] && origDil[p] ? 1 : 0;
+  m = fillInteriorHoles(out, w, h);
+  const fin = components(m, w, h);
+  const total = fin.comps.reduce((s, c) => s + c.size, 0);
+  const keep = new Set(fin.comps.filter(c => c.size > 0.02 * total).map(c => c.id));
+  if (keep.size && keep.size < fin.comps.length) {
+    const o2 = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) o2[p] = keep.has(fin.label[p]) ? 1 : 0;
+    m = o2;
+  }
+  return m;
+}
+/* Piece preview purification: skin pixels that remain inside the filled
+   silhouette (finger behind transparent plastic) are repainted with the
+   nearest non-skin piece colour, so no finger is visible in the cut-out. */
+function inpaintSkin(rgba, mask, w, h) {
+  const skin = strictSkinMask(rgba, w, h);
+  const out = new Uint8ClampedArray(rgba);
+  const bad = new Uint8Array(w * h);
+  let any = false;
+  for (let p = 0; p < w * h; p++) if (mask[p] && skin[p]) { bad[p] = 1; any = true; }
+  if (!any) return out;
+  // iterative neighbour diffusion from known piece pixels
+  const known = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) known[p] = mask[p] && !bad[p] ? 1 : 0;
+  for (let pass = 0; pass < Math.max(w, h); pass++) {
+    let changed = false;
+    const nextKnown = Uint8Array.from(known);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      if (!bad[p] || known[p]) continue;
+      let sr = 0, sg = 0, sb = 0, n = 0;
+      const dirs = [p - 1, p + 1, p - w, p + w];
+      const ok = [x > 0, x < w - 1, y > 0, y < h - 1];
+      dirs.forEach((q, k) => {
+        if (ok[k] && known[q]) { sr += out[q * 4]; sg += out[q * 4 + 1]; sb += out[q * 4 + 2]; n++; }
+      });
+      if (n) {
+        out[p * 4] = sr / n; out[p * 4 + 1] = sg / n; out[p * 4 + 2] = sb / n;
+        nextKnown[p] = 1; changed = true;
+      }
+    }
+    known.set(nextKnown);
+    if (!changed) break;
+  }
+  return out;
+}
 /* Clean a mask without distortion: drop hand + islands, fill only small
    non-skin holes, snap the boundary band to local colour (light matting). */
 function refineMask(mask, rgba, w, h, opts) {
   opts = opts || {};
-  const skin = opts.skin || skinMask(rgba, w, h);
-  let m = Uint8Array.from(mask);
-  if (opts.hand) {
-    const hd = dilate(opts.hand, w, h, Math.max(1, Math.round(Math.min(w, h) / 320)));
-    for (let p = 0; p < w * h; p++) if (hd[p]) m[p] = 0;
-  }
+  const skin = opts.skin || strictSkinMask(rgba, w, h);
+  // v1.1.1: fingers/skin out first, always (dilated hand + dilated skin)
+  let m = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
   const it = Math.max(1, Math.round(Math.min(w, h) / 300));
   m = morphIter(m, w, h, 'open', it);
   // drop islands
@@ -810,7 +987,7 @@ function refineMask(mask, rgba, w, h, opts) {
   for (const c of holes.comps) {
     if (c.size > Math.max(0.04 * Math.max(area, 1), 0.015 * w * h)) continue;
     const st = holeStats.get(c.id);
-    if (!st || st.border || (st.skinN / Math.max(st.n, 1) > 0.25 && c.size > 0.012 * w * h)) continue;
+    if (!st || st.border) continue; // interior hole (finger through/behind piece): refill silhouette, preview inpaints it
     for (let p = 0; p < w * h; p++) if (holes.label[p] === c.id) m[p] = 1;
   }
   // remove thin leakage tendrils: opening + reconstruction from point cores
@@ -853,7 +1030,7 @@ function refineMask(mask, rgba, w, h, opts) {
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const p = y * w + x;
     if (!ringOut[p] || bandIn[p]) continue; // only the band
-    if (opts.hand && opts.hand[p]) { m[p] = 0; continue; }
+    if ((opts.hand && opts.hand[p]) || skin[p]) { m[p] = 0; continue; } // v1.1.1: matting must not regrow fingers
     const i = p * 4;
     m[p] = modelLik(rgba, i, fgM) > modelLik(rgba, i, bgM) ? 1 : 0;
   }
@@ -867,13 +1044,15 @@ function refineMask(mask, rgba, w, h, opts) {
     for (let p = 0; p < w * h; p++) out[p] = fkeep.has(fin.label[p]) ? 1 : 0;
     m = out;
   }
+  // v1.1.1 final guarantee: no protruding finger/skin survives refinement
+  m = removeFingers(m, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
   return m;
 }
 /* Auto multi-part prompts: salient minus skin minus hand, distance peaks
    along each component (head + shaft + handle of a held tool), negatives
    on hand/skin and background corners. */
 function candidatePointsV2(rgba, salient, w, h, hand) {
-  const skin = skinMask(rgba, w, h);
+  const skin = strictSkinMask(rgba, w, h);
   const scale = salient instanceof Uint8Array ? 1 / 255 : 1;
   let cand = new Uint8Array(w * h);
   for (let p = 0; p < w * h; p++)
@@ -928,7 +1107,7 @@ function candidatePointsV2(rgba, salient, w, h, hand) {
   return { points: points.slice(0, 6), negatives: negatives.slice(0, 6), candidate, skin };
 }
 
-const api = { handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
