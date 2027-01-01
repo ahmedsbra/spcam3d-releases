@@ -298,6 +298,10 @@ function countEndRuns(mask,w,h,pa,atStart){
   return best;
 }
 function understandObject(rgba,mask,w,h){
+  const pol=polarityInfo(mask,rgba,w,h,null);
+  if(pol.suspect)return{kind:'inverted-background',tines:0,confidence:0.9,
+    labelAr:'خلفية لا قطعة — القطعة الحقيقية خارج التحديد أسفله',
+    parts:[],rules:['أعد الفصل على الجسم نفسه'],flat:{flat:false},focus:null,holeFrac:0,polarity:pol};
   const info=flatThinInfo(rgba,mask,w,h),focus=targetFocus(mask,w,h);
   if(!focus)return{kind:'unknown',labelAr:'قطعة غير مصنفة',parts:[],rules:[],confidence:0,flat:info,focus:null};
   const pa=info.axis||principalAxis(mask,w,h);
@@ -917,7 +921,7 @@ function chooseMask(masks, scores, rgba, w, h, points) {
     const cov = area / (w * h), skinFrac = skinArea / area;
     const contains = points.reduce((s, pt) =>
       s + (mask[Math.min(h - 1, Math.floor(pt.y * h)) * w + Math.min(w - 1, Math.floor(pt.x * w))] ? 1 : 0), 0) / points.length;
-    let score = (scores[k] || 0) - 2 * skinFrac - 0.8 * cov + 0.3 * contains;
+    let score = (scores[k] || 0) - 2 * skinFrac - 0.8 * cov + 0.3 * contains - (polarityInfo(mask, rgba, w, h, points).suspect ? 2.5 : 0); // v2.6.0
     if (cov > 0.45 || cov < 0.015) score -= 0.5;
     if (!best || score > best.score) best = { score, index: k, mask, cov, skinFrac };
   });
@@ -1026,8 +1030,12 @@ function detachedInfo(mask, w, h, points) {
   const { label, comps } = components(mask, w, h);
   const total = comps.reduce((s2, c) => s2 + c.size, 0);
   const pointed = comps.filter(c => compHasPoint(label, c, w, h, points));
-  const anchor = pointed.length ? pointed
-    : comps.length ? [comps.reduce((a, b) => b.size > a.size ? b : a)] : [];
+  const largest = comps.length ? comps.reduce((a, b) => b.size > a.size ? b : a) : null;
+  const pointedArea = pointed.reduce((s2, c) => s2 + c.size, 0);
+  // v2.6.0: a stray auto point in background must not anchor a fragment
+  // and drop the real object component
+  const anchor = pointed.length && pointedArea >= 0.25 * (largest ? largest.size : 0) ? pointed
+    : largest ? [largest] : [];
   const anchorArea = anchor.reduce((s2, c) => s2 + c.size, 0);
   const keep = new Set(), dropped = [];
   for (const c of comps) {
@@ -1328,6 +1336,110 @@ function stripTablePlane(mask, rgba, w, h, points) {
   return out;
 }
 
+
+/* ---------- v2.6.0: mask polarity — background is never the piece ----------
+   Ahmed's v2.5.0 fork: the mask selected the light background ABOVE the
+   fork, left the fork itself outside, understood it as a generic piece
+   and still claimed ✅. A background mask hugs several image borders,
+   fills the top strip, matches the border colour with low variance and
+   sits high, while a strong coherent object (dark metal fork) lies
+   OUTSIDE it below. Now mask and complement are compared: when the mask
+   looks like background and the complement holds a real object, the
+   object is extracted from the complement (colour distance from the
+   border/background model, skin excluded, tine gaps kept) and used
+   instead. The quality gate refuses an inverted mask outright. */
+function borderColourModel(rgba,w,h){
+  const rs=[],gs=[],bs=[];
+  for(let x=0;x<w;x+=2)for(const y of[0,1,h-2,h-1]){const i=(y*w+x)*4;rs.push(rgba[i]);gs.push(rgba[i+1]);bs.push(rgba[i+2]);}
+  for(let y=0;y<h;y+=2)for(const x of[0,1,w-2,w-1]){const i=(y*w+x)*4;rs.push(rgba[i]);gs.push(rgba[i+1]);bs.push(rgba[i+2]);}
+  const med=a=>{a.sort((p,q)=>p-q);return a[a.length>>1];};
+  const r=med(rs),g=med(gs),b=med(bs);
+  let sd=0;for(let k=0;k<rs.length;k++)sd+=Math.hypot(rs[k]-r,gs[k]-g,bs[k]-b);
+  return{r,g,b,spread:sd/Math.max(1,rs.length),lum:.299*r+.587*g+.114*b};
+}
+function extractObjectFromBackground(rgba,w,h){
+  const bg=borderColourModel(rgba,w,h),skin=strictSkinMask(rgba,w,h);
+  const thr=Math.max(46,bg.spread*1.9);
+  let cand=new Uint8Array(w*h);
+  for(let p=0;p<w*h;p++){if(skin[p])continue;const i=p*4;
+    const d=Math.hypot(rgba[i]-bg.r,rgba[i+1]-bg.g,rgba[i+2]-bg.b);
+    const lum=.299*rgba[i]+.587*rgba[i+1]+.114*rgba[i+2];
+    if(d>thr||lum<bg.lum-58)cand[p]=1;}
+  cand=morphIter(cand,w,h,'open',Math.max(1,Math.round(Math.min(w,h)/300)));
+  const{label,comps}=components(cand,w,h);
+  const scored=comps.filter(c=>c.size>0.0025*w*h).map(c=>{
+    const bw=c.maxX-c.minX+1,bh=c.maxY-c.minY+1;
+    const sides=(c.minX<=1)+(c.maxX>=w-2)+(c.minY<=1)+(c.maxY>=h-2);
+    const centre=1-Math.hypot(c.cx/w-.5,c.cy/h-.5);
+    let score=Math.log(c.size)+1.6*centre+0.35*Math.log(Math.max(bw,bh)/Math.max(1,Math.min(bw,bh)));
+    if(sides>=3)score-=2.2; // background frame, not an object
+    if(c.size>0.45*w*h)score-=2.5;
+    return{c,score,sides};}).sort((a,b)=>b.score-a.score);
+  if(!scored.length)return null;
+  const best=scored[0].c,keep=new Set([best.id]);
+  for(const{ c }of scored.slice(1)){ // parts of same piece split by shine
+    const near=Math.hypot(c.cx-best.cx,c.cy-best.cy)<0.42*Math.hypot(w,h);
+    const overlapX=c.minX<best.maxX&&c.maxX>best.minX,overlapY=c.minY<best.maxY&&c.maxY>best.minY;
+    if(near&&(overlapX||overlapY)&&c.size>0.06*best.size)keep.add(c.id);}
+  let out=new Uint8Array(w*h);
+  for(let p=0;p<w*h;p++)out[p]=keep.has(label[p])?1:0;
+  out=morphIter(out,w,h,'close',Math.max(2,Math.round(Math.min(w,h)/300)));
+  out=fillSmallHoles(out,w,h); // tine gaps / gear bore stay open
+  const fin=components(out,w,h);
+  if(fin.comps.length>1){const big=fin.comps.reduce((a,b)=>b.size>a.size?b:a);
+    const keep2=new Set(fin.comps.filter(c=>c.id===big.id||c.size>0.08*big.size).map(c=>c.id));
+    const o2=new Uint8Array(w*h);for(let p=0;p<w*h;p++)o2[p]=keep2.has(fin.label[p])?1:0;out=o2;}
+  for(let x=0;x<w;x++){out[x]=0;out[(h-1)*w+x]=0;} // cropped handle at frame edge must still close
+  for(let y=0;y<h;y++){out[y*w]=0;out[y*w+w-1]=0;}
+  return out;
+}
+function polarityInfo(mask,rgba,w,h,points){
+  const empty={suspect:false,score:0};
+  if(!mask||!rgba)return empty;
+  const st=maskStats(mask,w,h);if(!st.area||!st.bbox)return empty;
+  const bg=borderColourModel(rgba,w,h);
+  let bgMatch=0,topN=0,topTot=0,sx=0,sy=0,lumS=0,lum2=0;
+  const sideN=[0,0,0,0],sideTot=[h,h,w,w];
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;
+    if(y<0.18*h){topTot++;if(mask[p])topN++;}
+    if(!mask[p])continue;sx+=x;sy+=y;
+    const i=p*4,d=Math.hypot(rgba[i]-bg.r,rgba[i+1]-bg.g,rgba[i+2]-bg.b);
+    if(d<48)bgMatch++;
+    const lum=.299*rgba[i]+.587*rgba[i+1]+.114*rgba[i+2];lumS+=lum;lum2+=lum*lum;
+    if(x<=1)sideN[0]++;if(x>=w-2)sideN[1]++;if(y<=1)sideN[2]++;if(y>=h-2)sideN[3]++;}
+  const cx=sx/st.area/w,cy=sy/st.area/h,topFrac=topN/Math.max(1,topTot);
+  const bgFrac=bgMatch/st.area,bboxW=(st.bbox[2]-st.bbox[0]+1)/w,bboxH=(st.bbox[3]-st.bbox[1]+1)/h;
+  const lumStd=Math.sqrt(Math.max(0,lum2/st.area-(lumS/st.area)**2));
+  const sides=sideN.filter((n,k)=>n>0.22*sideTot[k]).length;
+  // strong object OUTSIDE the mask (the real fork below the background)
+  const cand=extractObjectFromBackground(rgba,w,h);
+  let outsideFrac=0,outsideCy=0,outsideBelow=false,candCov=0,overlap=0;
+  if(cand){let n=0,oy=0;for(let p=0;p<w*h;p++)if(cand[p]){n++;oy+=(p/w|0);if(mask[p])overlap++;}
+    candCov=n/(w*h);outsideFrac=(n-overlap)/(w*h);outsideCy=n?oy/n/h:0;
+    outsideBelow=outsideCy>cy+0.10;}
+  let score=0;
+  if(st.cov>0.14&&st.cov<0.60)score+=1;
+  if(bboxW>0.78)score+=2;
+  if(topFrac>0.55)score+=2;else if(topFrac>0.38)score+=1;
+  if(sides>=3)score+=2;else if(sides===2)score+=1;
+  if(bgFrac>0.52)score+=2;else if(bgFrac>0.36)score+=1;
+  if(cy<0.42)score+=1;
+  if(lumStd<34)score+=1;
+  if(outsideFrac>0.018&&outsideBelow)score+=3;
+  else if(outsideFrac>0.03)score+=1;
+  const suspect=score>=8&&bgFrac>0.36&&outsideFrac>0.018&&candCov>0.015&&candCov<0.45;
+  return{suspect,score,cov:st.cov,topFrac,bgFrac,bboxW,bboxH,cx,cy,sides,lumStd,
+    outsideFrac,outsideCy,candCov,candidate:suspect?cand:null};
+}
+function fixMaskPolarity(mask,rgba,w,h,points){
+  const info=polarityInfo(mask,rgba,w,h,points);
+  if(!info.suspect||!info.candidate)return mask;
+  // complement object wins only if it is plainly more object-like
+  const candInfo=polarityInfo(info.candidate,rgba,w,h,points);
+  if(candInfo.suspect)return mask;
+  return info.candidate;
+}
+
 /* Quality gate: a tiny dark fragment or a hand-filled blob must not pass. */
 function maskQuality(mask, rgba, w, h, opts) {
   opts = opts || {};
@@ -1366,13 +1478,16 @@ function maskQuality(mask, rgba, w, h, opts) {
   // v2.3.0: wide table plane around a slim vertical piece = refused
   const tableFrac = tablePlaneInfo(mask, rgba, w, h, pts).frac;
   if (tableFrac > 0.10) reasons.push('table-plane');
+  // v2.6.0: background selected, real object outside below = never ✅
+  const polarity = polarityInfo(mask, rgba, w, h, pts);
+  if (polarity.suspect) reasons.push('inverted-bg');
   let score = 1 - Math.abs(Math.log(Math.max(st.cov, 1e-4) / 0.16)) * 0.35
     - 2.2 * handFrac - 1.1 * skinFrac + 0.35 * contains
     + 0.25 * st.largestFrac + 0.2 * Math.min(st.solidity * 2, 1)
-    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 2.0 * bgSwallowFrac - 2.2 * tableFrac - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
+    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 2.0 * bgSwallowFrac - 2.2 * tableFrac - (polarity.suspect ? 3.0 : 0) - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
   if (opts.iou != null) score += 0.5 * opts.iou;
   return { ok: reasons.length === 0, reasons, score, cov: st.cov, skinFrac,
-    handFrac, contains, solidity: st.solidity, comps: st.comps,
+    handFrac, contains, solidity: st.solidity, comps: st.comps, polarity,
     largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac, tableFrac };
 }
 /* ---------- v1.1.1: fingers/skin never inside the piece ----------
@@ -1568,6 +1683,16 @@ function inpaintSkin(rgba, mask, w, h) {
    non-skin holes, snap the boundary band to local colour (light matting). */
 function refineMask(mask, rgba, w, h, opts) {
   opts = opts || {};
+  const _prePolarity = mask;
+  mask = fixMaskPolarity(mask, rgba, w, h, opts.points); // v2.6.0 background is never the piece
+  if (mask !== _prePolarity) { // auto point sat in background: reseed on the real object
+    const foc = targetFocus(mask, w, h);
+    if (foc && foc.seeds.length) opts = { ...opts, points: foc.seeds.slice(0, 4) };
+    // extracted object is already morph-cleaned; heavy opening/tendril
+    // reconstruction would erode fork tines — light clean only
+    let m2 = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin: opts.skin || strictSkinMask(rgba, w, h), points: opts.points });
+    return fillSmallHoles(m2, w, h);
+  }
   const skin = opts.skin || strictSkinMask(rgba, w, h);
   // v1.5.0 void guarantee: refinement may adjust the edge band only.
   // Pixels well outside the original mask (clamp void, background)
@@ -1720,9 +1845,17 @@ function candidatePointsV2(rgba, salient, w, h, hand) {
     points.push(...peaks);
     if (points.length >= 5) break;
   }
-  const candidate = new Uint8Array(w * h);
+  let candidate = new Uint8Array(w * h);
   const keepIds = new Set(usable.map(c => c.id));
   for (let p = 0; p < w * h; p++) candidate[p] = keepIds.has(label[p]) ? 1 : 0;
+  // v2.6.0: salient picked the background — seed points on the real object
+  const fixedCand = fixMaskPolarity(candidate, rgba, w, h, points);
+  if (fixedCand !== candidate) {
+    candidate = fixedCand;
+    const foc = targetFocus(candidate, w, h);
+    points.length = 0;
+    if (foc && foc.seeds.length) points.push(...foc.seeds.slice(0, 4));
+  }
   if (!points.length) points.push({ x: 0.5, y: 0.5 });
   const negatives = [];
   const negPool = [];
@@ -2263,7 +2396,7 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { flatThinInfo, flatDepthCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
