@@ -101,6 +101,14 @@ function autosave(stage) {
   }, 350);
 }
 async function openProject(p, target) {
+  if (p.stage === 'burst' && p.photoBlob) {
+    currentProjectId = p.id; currentProjectName = p.name;
+    burstPhotos = [{ blob: p.photoBlob }, ...(p.extraPhotos || []).filter(e => e && e.blob).map(e => ({ blob: e.blob }))];
+    burstMode = true; renderBurst(); show('scr-cam');
+    toast('استُرجعت مجموعة صورك (' + burstPhotos.length + ') — التقط المزيد أو اضغط «🧩 تجميع الصور لبناء مجسّم»');
+    startCamera().catch(() => {});
+    return;
+  }
   if (!p.photoBlob && p.videoBlob) { toast('مشروع فيديو محفوظ — أعيد استخراج إطاراته الآن'); return onOrbitVideo(p.videoBlob); }
   const loaded = await loadImageSource(p.photoBlob);
   img = loaded; extraDepths = []; extraPhotos = (p.extraPhotos || []).filter(e => e && e.blob);
@@ -280,7 +288,7 @@ async function onPhoto(file, isExtra) {
       return;
     }
     img = loaded; extraDepths = []; extraPhotos = []; posPoints = []; negPoints = []; segHistory = []; handMask = null; handLandmarks = null; segQuality = null;
-    mask = null; mesh = null; currentProjectId = null; currentProjectName = '';
+    mask = null; mesh = null; if (!window.__keepProject) { currentProjectId = null; currentProjectName = ''; } window.__keepProject = false;
     show('scr-seg');
     segStatus('حُفظت صورتك في مشاريعي فوراً ✅ جارٍ فصل القطعة…');
     await saveProjectNow('photo'); // BEFORE heavy models: crash-safe
@@ -1317,14 +1325,114 @@ const _btnMulti = $('btn-multi-photos'); if (_btnMulti) _btnMulti.onclick = () =
 const _fileVideo = $('file-video'); if (_fileVideo) _fileVideo.onchange = e => { if (e.target.files[0]) onOrbitVideo(e.target.files[0]); e.target.value = ''; };
 const _fileMulti = $('file-multi'); if (_fileMulti) _fileMulti.onchange = e => { if (e.target.files.length) onMultiPhotos(e.target.files); e.target.value = ''; };
 
-$('btn-camera').onclick = async () => {
+async function startCamera() {
   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
     try {
       camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
-      $('cam').srcObject = camStream; show('scr-cam'); return;
-    } catch (e) { /* fall back to capture input */ }
+      $('cam').srcObject = camStream; show('scr-cam'); return true;
+    } catch (e) { /* fall back below */ }
   }
+  return false;
+}
+$('btn-camera').onclick = async () => {
+  burstMode = false; renderBurst();
+  if (await startCamera()) return;
   extraMode = false; $('file-cam').click();
+};
+
+/* ---------- v1.9.0 burst: capture any number of photos ----------
+   Ahmed: in the multi-photo button he could only take ONE photo
+   (iPhone sheet). Now the app's own camera stays open: shoot any
+   number from different angles, thumbnails + counter, delete any,
+   add from gallery, flash as usual, every photo saved to projects
+   instantly, then «🧩 تجميع الصور لبناء مجسّم» builds from all. */
+let burstMode = false, burstPhotos = [];
+function renderBurst() {
+  const panel = $('burst-panel'); if (!panel) return;
+  panel.style.display = burstMode ? 'block' : 'none';
+  $('btn-shoot').textContent = burstMode ? '📸 التقط صورة (تبقى الكاميرا مفتوحة)' : '📸 التقط الصورة';
+  $('burst-count').textContent = '📸 مجموعة الصور: ' + burstPhotos.length + ' صورة' +
+    (burstPhotos.length < 2 ? ' — التقط صورتين على الأقل من زاويتين' : ' ✅ جاهزة للتجميع');
+  const box = $('burst-thumbs'); box.innerHTML = '';
+  burstPhotos.forEach((p, i) => {
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'position:relative;width:74px;height:74px';
+    const im = document.createElement('img');
+    im.src = p.url || (p.url = URL.createObjectURL(p.blob));
+    im.style.cssText = 'width:74px;height:74px;object-fit:cover;border-radius:10px;border:2px solid #7CFC9B';
+    const del = document.createElement('button');
+    del.textContent = '✕'; del.title = 'حذف هذه الصورة';
+    del.style.cssText = 'position:absolute;top:-7px;inset-inline-end:-7px;width:26px;height:26px;border-radius:50%;border:0;background:#e11d48;color:#fff;font-weight:800;cursor:pointer';
+    del.onclick = async () => {
+      const [gone] = burstPhotos.splice(i, 1);
+      if (gone && gone.url) URL.revokeObjectURL(gone.url);
+      renderBurst(); await saveBurstProject();
+      toast('حُذفت الصورة — بقي ' + burstPhotos.length);
+    };
+    const num = document.createElement('span');
+    num.textContent = i + 1;
+    num.style.cssText = 'position:absolute;bottom:3px;inset-inline-start:5px;background:#04395ecc;color:#fff;border-radius:7px;padding:0 6px;font-size:12px;font-weight:800';
+    wrap.append(im, del, num); box.appendChild(wrap);
+  });
+  const asm = $('btn-burst-assemble');
+  asm.disabled = burstPhotos.length < 1;
+  asm.style.opacity = burstPhotos.length < 1 ? .45 : 1;
+  asm.textContent = '🧩 تجميع الصور لبناء مجسّم (' + burstPhotos.length + ')';
+}
+async function saveBurstProject() {
+  // instant save before any processing: crash/close never loses shots
+  try {
+    if (!burstPhotos.length) return;
+    if (!currentProjectId) { currentProjectId = 'p' + Date.now(); currentProjectName = 'مجموعة صور قطعة ' + new Date().toLocaleString('ar'); }
+    let thumb = '';
+    try {
+      const bmp = await createImageBitmap(burstPhotos[0].blob);
+      const cv = document.createElement('canvas'); cv.width = 120;
+      cv.height = Math.max(1, Math.round(120 * bmp.height / bmp.width));
+      cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+      if (bmp.close) bmp.close();
+      thumb = cv.toDataURL('image/jpeg', 0.7);
+    } catch (e) {}
+    await idbPut({ id: currentProjectId, name: currentProjectName, created: currentProjectId,
+      updated: Date.now(), stage: 'burst', thumb,
+      photoBlob: burstPhotos[0].blob, golden: false, pieceBlob: null, mask: null,
+      posPoints: [], negPoints: [],
+      extraPhotos: burstPhotos.slice(1).map((p, i) => ({ blob: p.blob, angleDeg: Math.round((i + 1) * 360 / burstPhotos.length), golden: false })),
+      videoBlob: null, settings: { ...settings }, meshStats: null });
+    localStorage.setItem('spcam3d-last-project', currentProjectId);
+  } catch (e) { console.warn('burst save', e); }
+}
+async function addBurstPhoto(blob) {
+  if (!blob) return;
+  burstPhotos.push({ blob });
+  renderBurst();
+  await saveBurstProject();
+  toast('📸 صورة ' + burstPhotos.length + ' حُفظت في مشاريعك فوراً — حرّك الجوال لزاوية أخرى والتقط');
+  if (navigator.vibrate) navigator.vibrate(35);
+}
+$('btn-burst').onclick = async () => {
+  burstMode = true; burstPhotos = []; currentProjectId = null; currentProjectName = '';
+  renderBurst();
+  if (await startCamera()) { renderBurst(); toast('📸 التقط أي عدد من الصور من زوايا مختلفة، ثم «🧩 تجميع الصور لبناء مجسّم»'); return; }
+  // no in-app camera (permission/browser): gallery multi-select into the tray
+  show('scr-cam'); renderBurst();
+  toast('تعذّرت كاميرا البرنامج — أضف صوراً من المعرض أو اسمح بالكاميرا');
+  $('file-burst-gallery').click();
+};
+$('btn-burst-gallery').onclick = () => $('file-burst-gallery').click();
+$('file-burst-gallery').onchange = async e => {
+  const files = Array.from(e.target.files || []); e.target.value = '';
+  for (const f of files) await addBurstPhoto(f);
+  if (files.length) toast('أُضيفت ' + files.length + ' صورة من المعرض — المجموع ' + burstPhotos.length);
+};
+$('btn-burst-assemble').onclick = async () => {
+  if (!burstPhotos.length) return toast('التقط صورة واحدة على الأقل أولاً');
+  const blobs = burstPhotos.map(p => p.blob);
+  stopCam(); burstMode = false;
+  window.__keepProject = true; // assembled model stays in the same saved project
+  toast('🧩 جارٍ تجميع ' + blobs.length + ' صورة لبناء المجسّم…');
+  await onMultiPhotos(blobs);
+  burstPhotos = []; renderBurst();
 };
 $('file-cam').onchange = e => { if (e.target.files[0]) onPhoto(e.target.files[0], extraMode); e.target.value = ''; };
 /* ---------- flash (v1.1.0): on / auto / off, saved choice ---------- */
@@ -1349,7 +1457,6 @@ function frameBrightness(v) {
   } catch (e) { return 128; }
 }
 async function setTorch(on) {
-  // Android native torch first (CameraManager), then getUserMedia constraint
   if (window.SpCamNative && window.SpCamNative.setTorch) {
     try { if (window.SpCamNative.setTorch(on)) return true; } catch (e) { /* fall through */ }
   }
@@ -1364,36 +1471,42 @@ async function setTorch(on) {
   return false;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-$('btn-shoot').onclick = async () => {
+async function captureFrameBlob() {
   const v = $('cam');
+  if (!v.videoWidth) throw new Error('الكاميرا لم تجهز بعد');
   const wantFlash = settings.flash === 'on' ||
     (settings.flash === 'auto' && frameBrightness(v) < 85);
   let torchOn = false;
   if (wantFlash) {
     torchOn = await setTorch(true);
-    if (torchOn) await sleep(450); // let exposure settle under flash
+    if (torchOn) await sleep(450);
     else {
-      // honest fallback: white screen light at capture moment
       $('flash-note').textContent = 'متصفح هذا الجهاز لا يدعم فلاش الكاميرا مباشرة — أضاءت الشاشة بيضاء لحظة الالتقاط بديلاً.';
       const ov = $('flash-overlay'); ov.style.display = 'block';
       await sleep(350);
       const cv0 = document.createElement('canvas');
       cv0.width = v.videoWidth; cv0.height = v.videoHeight;
       cv0.getContext('2d').drawImage(v, 0, 0);
-      ov.style.display = 'none'; stopCam();
-      cv0.toBlob(b => onPhoto(b, extraMode), 'image/jpeg', 0.92);
-      return;
+      ov.style.display = 'none';
+      return canvasBlob(cv0, 'image/jpeg', 0.92);
     }
   }
   const cv = document.createElement('canvas');
   cv.width = v.videoWidth; cv.height = v.videoHeight;
   cv.getContext('2d').drawImage(v, 0, 0);
   if (torchOn) await setTorch(false);
-  stopCam();
-  cv.toBlob(b => onPhoto(b, extraMode), 'image/jpeg', 0.92);
+  return canvasBlob(cv, 'image/jpeg', 0.92);
+}
+$('btn-shoot').onclick = async () => {
+  try {
+    const blob = await captureFrameBlob();
+    if (burstMode) { await addBurstPhoto(blob); return; } // camera stays open
+    stopCam();
+    onPhoto(blob, extraMode);
+  } catch (err) { toast('تعذّر الالتقاط: ' + err.message); }
 };
 function stopCam() { if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; } }
-document.querySelectorAll('[data-back]').forEach(b => b.onclick = () => { stopCam(); show('scr-home'); });
+document.querySelectorAll('[data-back]').forEach(b => b.onclick = () => { stopCam(); burstMode = false; show('scr-home'); });
 
 /* ---------- WebGL viewer (touch rotate/flip/zoom/pan, inertia) ---------- */
 const viewer = (() => {
