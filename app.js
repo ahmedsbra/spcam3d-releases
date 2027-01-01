@@ -213,10 +213,10 @@ async function checkResume() {
       const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
       if (p) {
         await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
-        toast('حُدّث البرنامج إلى v2.6.0 ✅ واستُرجع مشروعك كما كان');
+        toast('حُدّث البرنامج إلى v2.7.0 ✅ واستُرجع مشروعك كما كان');
         return;
       }
-      toast('حُدّث البرنامج إلى v2.6.0 ✅');
+      toast('حُدّث البرنامج إلى v2.7.0 ✅');
     }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
@@ -479,8 +479,12 @@ async function runSegmentation(image) {
   const job = beginSegJob();
   try { localStorage.setItem('spcam3d-processing', currentProjectId || '1'); } catch (e) {}
   try {
-    const result = await segmentImage(target, null, job);
+    let result = await segmentImage(target, null, job);
     segCheck(job);
+    if (result && !(segQuality && segQuality.golden)) { // v2.7.0 final guard: background zero
+      result = E.purgeBackground(result, target.rgba, target.w, target.h, posPoints);
+      segQuality = E.maskQuality(result, target.rgba, target.w, target.h, { hand: handMask, points: posPoints });
+    }
     try { localStorage.removeItem('spcam3d-processing'); } catch (e) {}
     segJobEnd('اكتمل الفصل ✅');
     if (!image) { mask = result; drawSeg(); }
@@ -719,10 +723,9 @@ async function segmentImage(image, seed, job) {
     if (!useNativeSam) {
       const hadPoints = posPoints.length > 0;
       let early = await segmentOnServer(image, posPoints, job);
-      if (early) early = E.fixMaskPolarity(early, image.rgba, image.w, image.h, posPoints); // v2.6.0
-      if (early) early = E.stripBackgroundSwallow(early, image.rgba, image.w, image.h, posPoints); // v1.8.0
-      if (early && !E.maskQuality(early, image.rgba, image.w, image.h, { points: posPoints }).ok && !hadPoints) {
-        early = null; posPoints = []; // v2.6.0 inverted/bad auto mask: fall through, never ✅
+      if (early) early = E.refineMask(early, image.rgba, image.w, image.h, { points: posPoints }); // v2.7.0 backgrounds ignored entirely
+      if (early && !E.maskQuality(early, image.rgba, image.w, image.h, { points: posPoints }).ok) {
+        early = null; if (!hadPoints) posPoints = []; // v2.7.0 auto re-separation: fall through, never ✅ with background
       }
       if (early) {
         if (!posPoints.length) {
@@ -768,9 +771,8 @@ async function segmentImage(image, seed, job) {
     segStatus('جارٍ تحديد القطعة بأجزائها (' + posPoints.length + ' نقطة)…', 55);
     // v1.4.2: heavy segmentation on Ahmed's PC whenever it is available
     let serverMask = await segmentOnServer(image, posPoints, job);
-    if (serverMask) serverMask = E.fixMaskPolarity(serverMask, image.rgba, image.w, image.h, posPoints); // v2.6.0
-    if (serverMask) serverMask = E.stripBackgroundSwallow(serverMask, image.rgba, image.w, image.h, posPoints); // v1.8.0
-    if (serverMask && E.maskQuality(serverMask, image.rgba, image.w, image.h, { points: posPoints }).reasons.includes('inverted-bg')) serverMask = null; // v2.6.0
+    if (serverMask) serverMask = E.refineMask(serverMask, image.rgba, image.w, image.h, { hand: handMask, points: posPoints }); // v2.7.0
+    if (serverMask && !E.maskQuality(serverMask, image.rgba, image.w, image.h, { points: posPoints }).ok) serverMask = null; // v2.7.0 re-separate on device
     if (serverMask) {
       segQuality = E.maskQuality(serverMask, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
       lastSegMs = Math.round(performance.now() - _t0);
@@ -895,7 +897,7 @@ function drawSeg() {
     ? 'لم أجد قطعة واضحة — المس أجزاء القطعة المقصودة في الصورة.'
     : q && q.ok
       ? ('🎯 فهمت الهدف: ' + (understanding?understanding.labelAr:'قطعة') + ' — حدّدته وركّزت عليه بنقاط حدوده (' + (understanding&&understanding.focus?understanding.focus.boundaryPoints.length:0) + ' نقطة) وقواعد شكله: ' + (understanding?understanding.rules.join('، '):'') + '. ' + (img.golden ? '✂️ قصّ ذهبي ✅ حوّل إلى مجسّم.' : 'تم الفصل ✅ (' + posPoints.length + ' جزء، ' + (lastSegMs / 1000).toFixed(1) + ' ث)'))
-      : '⚠️ الفصل غير دقيق بعد' + (q && q.reasons.includes('inverted-bg') ? ' (حُدّدت الخلفية لا القطعة — اضغط مطولاً على القطعة نفسها)' : q && (q.reasons.includes('huge') || q.reasons.includes('bg-swallow')) ? ' (القناع ابتلع الخلفية — اضغط مطولاً على القطعة نفسها)' : '') + ' — المس القطعة نفسها فقط، أو احذف جزءاً زائداً. (' + (lastSegMs / 1000).toFixed(1) + ' ث)';
+      : '⚠️ الفصل غير دقيق بعد' + (q && q.reasons.includes('inverted-bg') ? ' (حُدّدت الخلفية لا القطعة — اضغط مطولاً على القطعة نفسها)' : q && (q.reasons.includes('huge') || q.reasons.includes('bg-swallow') || q.reasons.includes('background-left')) ? ' (القناع ابتلع الخلفية — اضغط مطولاً على القطعة نفسها)' : '') + ' — المس القطعة نفسها فقط، أو احذف جزءاً زائداً. (' + (lastSegMs / 1000).toFixed(1) + ' ث)';
   drawPiece();
   autosave('seg');
 }
@@ -903,7 +905,7 @@ function pieceCropCanvas() {
   // v1.4.1: crop tightly to the piece bounds (+padding) so the preview
   // fills its frame; before, the full photo was drawn and the piece sat
   // small/cropped at the bottom under a huge empty checkerboard.
-  const box = E.maskBBox(mask, img.w, img.h, 0.05);
+  const box = E.maskBBox(mask, img.w, img.h, 0.015); // v2.7.0 tight crop, piece details fill frame
   if (!box) return null;
   const painted = E.inpaintSkin(img.rgba, mask, img.w, img.h); // no finger visible
   const cv = document.createElement('canvas'); cv.width = box.w; cv.height = box.h;
@@ -926,10 +928,12 @@ function drawPiece() {
   const crop = pieceCropCanvas();
   if (!crop) { cv.width = 320; cv.height = 180; cv.style.width = '100%'; cv.style.height = 'auto'; return; }
   cv.width = crop.width; cv.height = crop.height;
-  cv.getContext('2d').drawImage(crop, 0, 0);
+  const pctx = cv.getContext('2d'); pctx.imageSmoothingEnabled = true; pctx.imageSmoothingQuality = 'high';
+  try { pctx.filter = 'contrast(1.06) saturate(1.05)'; } catch (e) {}
+  pctx.drawImage(crop, 0, 0);
   // fit inside the card preserving aspect, never cropped, height capped
   const availW = (cv.parentElement ? cv.parentElement.clientWidth - 32 : 560) || 560;
-  const maxH = Math.min(520, Math.round((window.innerHeight || 700) * 0.62));
+  const maxH = Math.min(640, Math.round((window.innerHeight || 700) * 0.74)); // v2.7.0 larger detailed preview
   const scale = Math.min(availW / crop.width, maxH / crop.height);
   cv.style.width = Math.max(120, Math.round(crop.width * scale)) + 'px';
   cv.style.height = Math.max(80, Math.round(crop.height * scale)) + 'px';
@@ -2059,7 +2063,7 @@ if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) e
    running, or a PC generation job is in flight. The project and the
    current screen are saved first and restored after the reload.
    Android keeps its native silent APK update, so file:// is skipped. */
-const APP_VERSION = '2.6.0';
+const APP_VERSION = '2.7.0';
 let pendingUpdateVersion = '', updateApplying = false;
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
 function isNewerVersion(a, b) {
