@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>SpCam3d — صورة إلى مجسّم ثلاثي الأبعاد</title>
 <meta name="theme-color" content="#0b5ed7">
-<link rel="manifest" href="manifest.json?v=1.7.1">
+<link rel="manifest" href="manifest.json?v=1.8.0">
 <link rel="icon" href="icon-192.png">
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -47,11 +47,15 @@ input[type=number],select{background:#fff;color:#0b4fa8;border:0;border-radius:1
 footer{text-align:center;font-size:12px;opacity:.8;padding:8px}
 video#cam{width:100%;border-radius:14px;background:#000}
 .seg-tools{display:flex;gap:8px;flex-wrap:wrap}
+#seg-canvas{transition:transform .28s ease,filter .28s ease,box-shadow .28s ease}
+#seg-canvas.lifted{transform:scale(1.025);filter:brightness(1.14) saturate(1.12);box-shadow:0 18px 44px #000a,0 0 0 3px #7CFC9B,0 0 34px #0dcaf0aa}
+@keyframes pieceLift{0%{transform:translateY(14px) scale(.96);filter:drop-shadow(0 4px 6px #0008)}55%{transform:translateY(-10px) scale(1.03);filter:drop-shadow(0 22px 22px #000a)}100%{transform:none;filter:drop-shadow(0 10px 14px #0007)}}
+#piece-canvas.lift-anim{animation:pieceLift .75s ease}
 </style>
 </head>
 <body>
 <div id="upd"></div>
-<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v1.7.1</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
+<header><img src="icon-192.png" alt=""><div><h1>SpCam3d <span style="background:#7CFC9B;color:#04395e;border-radius:8px;padding:2px 9px;font-size:15px;vertical-align:middle">v1.8.0</span><small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
 <main>
 <!-- HOME -->
 <section id="scr-home" class="screen on">
@@ -114,7 +118,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
       <p class="note">مشروعك محفوظ فوراً — الإلغاء أو طول المعالجة لا يضيّع صورتك.</p>
     </div>
     <canvas id="seg-canvas" class="view"></canvas>
-    <p class="note">المس <b>أجزاء القطعة</b> واحداً بعد آخر (الرأس ثم الجسم ثم المقبض) فتُضاف كلها بنقاط مرقمة، ولمس نقطة مختارة يزيلها. اليد تُكشف وتُستبعد تلقائياً.</p>
+    <p class="note">✨ <b>اضغط مطولاً على القطعة</b> فتلمع وتُرفع وتُقصّ وتُفصل فوراً مثل «الصور» في آيفون. أو المس <b>أجزاء القطعة</b> واحداً بعد آخر (الرأس ثم الجسم ثم المقبض) فتُضاف كلها بنقاط مرقمة، ولمس نقطة مختارة يزيلها. اليد تُكشف وتُستبعد تلقائياً.</p>
     <div class="seg-tools">
       <button class="chip" id="tool-tap">➕ إضافة جزء باللمس</button>
       <button class="chip" id="tool-remove">➖ حذف جزء باللمس</button>
@@ -211,7 +215,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
   <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
   <button class="btn ghost small" data-back>رجوع</button></div>
 </section>
-<footer>SpCam3d v1.7.1 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
+<footer>SpCam3d v1.8.0 — للمبرمج: أحمد صبره 2027<br><a href="recover.html" style="color:#bfe9ff">🛟 صفحة الاسترجاع الآمنة (مشاريعي دون نماذج)</a></footer>
 </main>
 <div id="toast"></div><div id="flash-overlay"></div>
 <input type="file" id="file" accept="image/*" hidden>
@@ -222,7 +226,7 @@ video#cam{width:100%;border-radius:14px;background:#000}
 <input type="file" id="file-cam" accept="image/*" capture="environment" hidden>
 <div id="boot-err" style="display:none;background:#7a1020;color:#fff;border-radius:12px;padding:14px;margin:12px;font-size:15px;line-height:1.7"></div>
 <script>window.addEventListener('error',function(e){var d=document.getElementById('boot-err');if(d&&!window.__spcamReady){d.style.display='block';d.textContent='تعذّر بدء البرنامج على هذا المتصفح. أغلق الصفحة وافتح الرابط من جديد، وإن تكرر فامسح بيانات الموقع من إعدادات Safari ثم افتحه.';}});</script>
-<script src="engine.js?v=1.7.1"></script>
-<script src="app.js?v=1.7.1"></script>
+<script src="engine.js?v=1.8.0"></script>
+<script src="app.js?v=1.8.0"></script>
 </body>
 </html>

@@ -631,7 +631,8 @@ async function segmentImage(image, seed, job) {
   try {
     // v1.4.2: PC first, before ANY heavy model touches the phone
     if (!useNativeSam) {
-      const early = await segmentOnServer(image, posPoints, job);
+      let early = await segmentOnServer(image, posPoints, job);
+      if (early) early = E.stripBackgroundSwallow(early, image.rgba, image.w, image.h, posPoints); // v1.8.0
       if (early) {
         if (!posPoints.length) {
           const { comps } = E.components(early, image.w, image.h);
@@ -675,7 +676,8 @@ async function segmentImage(image, seed, job) {
     segCheck(job);
     segStatus('جارٍ تحديد القطعة بأجزائها (' + posPoints.length + ' نقطة)…', 55);
     // v1.4.2: heavy segmentation on Ahmed's PC whenever it is available
-    const serverMask = await segmentOnServer(image, posPoints, job);
+    let serverMask = await segmentOnServer(image, posPoints, job);
+    if (serverMask) serverMask = E.stripBackgroundSwallow(serverMask, image.rgba, image.w, image.h, posPoints); // v1.8.0
     if (serverMask) {
       segQuality = E.maskQuality(serverMask, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
       lastSegMs = Math.round(performance.now() - _t0);
@@ -751,12 +753,12 @@ function drawSeg() {
     overlay.data[i + 2] = overlay.data[i + 2] * 0.35 + 110;
   }
   ctx.putImageData(overlay, 0, 0);
-  // contour
-  ctx.fillStyle = '#0dcaf0';
+  // contour (v1.8.0: bright lift glow while long-pressing, like iPhone)
+  ctx.fillStyle = liftGlow ? '#7CFC9B' : '#0dcaf0';
   for (let y = 1; y < img.h - 1; y++) for (let x = 1; x < img.w - 1; x++) {
     const p = y * img.w + x;
     if (mask[p] && (!mask[p - 1] || !mask[p + 1] || !mask[p - img.w] || !mask[p + img.w]))
-      ctx.fillRect(x, y, 1.6, 1.6);
+      ctx.fillRect(x, y, liftGlow ? 3.2 : 1.6, liftGlow ? 3.2 : 1.6);
   }
   // numbered positive points + hand landmarks
   posPoints.forEach((pt, i) => {
@@ -777,7 +779,7 @@ function drawSeg() {
     ? 'لم أجد قطعة واضحة — المس أجزاء القطعة المقصودة في الصورة.'
     : q && q.ok
       ? (img.golden ? '✂️ قصّ آيفون ذهبي ✅ الشفافية قناع الفصل مباشرة بلا إعادة فصل — حوّل إلى مجسّم، أو أضف قصّات زوايا أخرى.' : 'تم فصل القطعة عن اليد والخلفية ✅ (' + posPoints.length + ' جزء، ' + (lastSegMs / 1000).toFixed(1) + ' ث) المس جزءاً آخر لإضافته، أو نقطة مرقمة لإزالتها.')
-      : '⚠️ الفصل غير دقيق بعد' + (q && q.reasons.includes('huge') ? ' (القناع ابتلع اليد/الخلفية)' : '') + ' — المس القطعة نفسها فقط، أو احذف جزءاً زائداً. (' + (lastSegMs / 1000).toFixed(1) + ' ث)';
+      : '⚠️ الفصل غير دقيق بعد' + (q && (q.reasons.includes('huge') || q.reasons.includes('bg-swallow')) ? ' (القناع ابتلع الخلفية — اضغط مطولاً على القطعة نفسها)' : '') + ' — المس القطعة نفسها فقط، أو احذف جزءاً زائداً. (' + (lastSegMs / 1000).toFixed(1) + ' ث)';
   drawPiece();
   autosave('seg');
 }
@@ -842,9 +844,8 @@ function segPointer(ev) {
   return { x, y };
 }
 let brushing = false;
-$('seg-canvas').addEventListener('pointerdown', async ev => {
-  if (!img) return;
-  const { x, y } = segPointer(ev);
+let liftGlow = false;
+async function segTap(x, y) {
   if (tool === 'tap') {
     const pt = { x: x / img.w, y: y / img.h };
     // v1.4.1: tapping a numbered point again removes it immediately.
@@ -885,7 +886,57 @@ $('seg-canvas').addEventListener('pointerdown', async ev => {
     if (id >= 0) for (let p = 0; p < img.w * img.h; p++) if (label[p] === id) mask[p] = 0;
     drawSeg();
     if (posPoints.length) await resegment();
-  } else { pushHistory(); brushing = true; brushAt(x, y); }
+  }
+}
+
+/* v1.8.0: long-press lift like iPhone Photos — press and hold the piece,
+   it glows/lifts, vibrates, then is cut out and separated at once from
+   that point (best available: PC server first, then on-device model).
+   Short tap keeps adding/removing numbered points; brush tools act
+   immediately and are never delayed by the long-press timer. */
+let pressState = null;
+async function longPressLift(x, y) {
+  if (!img || (img.golden && img.golden.mask)) return;
+  liftGlow = true;
+  const cv = $('seg-canvas'); cv.classList.add('lifted');
+  try { if (navigator.vibrate) navigator.vibrate(35); } catch (e) {}
+  segStatus('✨ رُفعت القطعة — جارٍ قصّها وفصلها فوراً مثل آيفون…');
+  drawSeg();
+  pushHistory();
+  posPoints = [{ x: x / img.w, y: y / img.h }]; negPoints = [];
+  await new Promise(r => setTimeout(r, 420)); // let the lift be seen
+  await resegment();
+  liftGlow = false; cv.classList.remove('lifted'); drawSeg();
+  const pc = $('piece-canvas');
+  if (pc) { pc.classList.remove('lift-anim'); void pc.offsetWidth; pc.classList.add('lift-anim'); }
+  try { if (navigator.vibrate) navigator.vibrate([18, 40, 18]); } catch (e) {}
+  if (segQuality && segQuality.ok) toast('✂️ قُصّت القطعة وفُصلت ✅');
+}
+$('seg-canvas').addEventListener('pointerdown', ev => {
+  if (!img) return;
+  const { x, y } = segPointer(ev);
+  if (tool === 'add' || tool === 'erase') { pushHistory(); brushing = true; brushAt(x, y); return; }
+  pressState = { x, y, cx: ev.clientX, cy: ev.clientY, lifted: false,
+    timer: setTimeout(() => {
+      if (!pressState) return;
+      pressState.lifted = true;
+      longPressLift(pressState.x, pressState.y);
+    }, 550) };
+});
+$('seg-canvas').addEventListener('pointermove', ev => {
+  if (pressState && !pressState.lifted &&
+      Math.hypot(ev.clientX - pressState.cx, ev.clientY - pressState.cy) > 14) {
+    clearTimeout(pressState.timer); pressState = null; // moved: not a press
+  }
+});
+addEventListener('pointerup', () => {
+  if (!pressState) return;
+  clearTimeout(pressState.timer);
+  const st = pressState; pressState = null;
+  if (!st.lifted) segTap(st.x, st.y); // short tap: points as before
+});
+addEventListener('pointercancel', () => {
+  if (pressState) { clearTimeout(pressState.timer); pressState = null; }
 });
 let brushRaf = false;
 $('seg-canvas').addEventListener('pointermove', ev => { if (!brushing || brushRaf) return; brushRaf = true; const { x, y } = segPointer(ev); requestAnimationFrame(() => { brushRaf = false; brushAt(x, y); }); });

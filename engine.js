@@ -914,6 +914,63 @@ function backgroundNegatives(mask, w, h, points, salient) {
   }
   return negs.slice(0, 6);
 }
+
+/* ---------- v1.8.0: connected background swallow never survives ----------
+   Ahmed's v1.7.1 holder mask swallowed a large white wall/background
+   area CONNECTED to the piece, so detached-component dropping could
+   not remove it. Background-like pixels inside the mask (bright +
+   low saturation, or matching the border colour) forming a large
+   border/top-touching region with no positive point are background,
+   not piece — strip them, and the quality gate refuses such masks. */
+function backgroundSwallowInfo(mask, rgba, w, h, points) {
+  const area = mask ? mask.reduce((s2, v) => s2 + v, 0) : 0;
+  if (!area) return { frac: 0, drop: new Set(), label: null };
+  // border colour sample (median-ish mean of border pixels)
+  let br = 0, bg2 = 0, bb = 0, bn = 0;
+  for (let x = 0; x < w; x += 2) for (const y of [0, h - 1]) {
+    const i = (y * w + x) * 4; br += rgba[i]; bg2 += rgba[i + 1]; bb += rgba[i + 2]; bn++;
+  }
+  for (let y = 0; y < h; y += 2) for (const x of [0, w - 1]) {
+    const i = (y * w + x) * 4; br += rgba[i]; bg2 += rgba[i + 1]; bb += rgba[i + 2]; bn++;
+  }
+  br /= bn; bg2 /= bn; bb /= bn;
+  const bgLike = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) {
+    if (!mask[p]) continue;
+    const i = p * 4, r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    const sat = mx === 0 ? 0 : (mx - mn) / mx;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const borderDist = Math.hypot(r - br, g - bg2, b - bb);
+    if ((lum > 175 && sat < 0.20) || borderDist < 42) bgLike[p] = 1;
+  }
+  // protect a disk around every positive point (piece highlights)
+  const scale = Math.min(w, h);
+  for (const pt of points || []) {
+    const px = pt.x * w, py = pt.y * h, rr = Math.max(8, scale * 0.05);
+    for (let y = Math.max(0, Math.floor(py - rr)); y <= Math.min(h - 1, py + rr); y++)
+      for (let x = Math.max(0, Math.floor(px - rr)); x <= Math.min(w - 1, px + rr); x++)
+        if (Math.hypot(x - px, y - py) < rr) bgLike[y * w + x] = 0;
+  }
+  const { label, comps } = components(bgLike, w, h);
+  const drop = new Set(); let dropN = 0;
+  for (const c of comps) {
+    const touchesEdge = c.minX <= 1 || c.minY <= 1 || c.maxX >= w - 2 || c.maxY >= h - 2 ||
+      c.minY < 0.06 * h;
+    if (touchesEdge && c.size > 0.02 * area && c.size > 0.008 * w * h) {
+      drop.add(c.id); dropN += c.size;
+    }
+  }
+  return { frac: dropN / area, drop, label };
+}
+function stripBackgroundSwallow(mask, rgba, w, h, points) {
+  const info = backgroundSwallowInfo(mask, rgba, w, h, points);
+  if (!info.drop.size) return mask;
+  const out = Uint8Array.from(mask);
+  for (let p = 0; p < w * h; p++) if (info.drop.has(info.label[p])) out[p] = 0;
+  return out;
+}
+
 /* Quality gate: a tiny dark fragment or a hand-filled blob must not pass. */
 function maskQuality(mask, rgba, w, h, opts) {
   opts = opts || {};
@@ -946,14 +1003,17 @@ function maskQuality(mask, rgba, w, h, opts) {
     detachedFrac = st.area ? info.dropped.reduce((s2, c) => s2 + c.size, 0) / st.area : 0;
     if (detachedFrac > 0.08) reasons.push('detached-bg');
   }
+  // v1.8.0: large connected white/background area inside mask = refused
+  const bgSwallowFrac = backgroundSwallowInfo(mask, rgba, w, h, pts).frac;
+  if (bgSwallowFrac > 0.08) reasons.push('bg-swallow');
   let score = 1 - Math.abs(Math.log(Math.max(st.cov, 1e-4) / 0.16)) * 0.35
     - 2.2 * handFrac - 1.1 * skinFrac + 0.35 * contains
     + 0.25 * st.largestFrac + 0.2 * Math.min(st.solidity * 2, 1)
-    - 0.4 * st.borderFrac - 1.2 * detachedFrac - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
+    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 2.0 * bgSwallowFrac - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
   if (opts.iou != null) score += 0.5 * opts.iou;
   return { ok: reasons.length === 0, reasons, score, cov: st.cov, skinFrac,
     handFrac, contains, solidity: st.solidity, comps: st.comps,
-    largestFrac: st.largestFrac, area: st.area, detachedFrac };
+    largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac };
 }
 /* ---------- v1.1.1: fingers/skin never inside the piece ----------
    Ahmed saw finger parts inside the lighter/tool masks. Skin is now
@@ -1159,6 +1219,7 @@ function refineMask(mask, rgba, w, h, opts) {
   // v1.2.1: detached ceiling/background block out FIRST, before any
   // closing can bridge it to the piece
   mask = dropDetachedComponents(mask, w, h, opts.points);
+  mask = stripBackgroundSwallow(mask, rgba, w, h, opts.points); // v1.8.0 connected white bg
   // v1.1.1: fingers/skin out first, always (dilated hand + dilated skin)
   let m = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
   m = dropDetachedComponents(m, w, h, opts.points);
@@ -1254,6 +1315,7 @@ function refineMask(mask, rgba, w, h, opts) {
   m = removeFingers(m, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
   // v1.2.1 final guarantee: no detached background block survives either
   m = dropDetachedComponents(m, w, h, opts.points);
+  m = stripBackgroundSwallow(m, rgba, w, h, opts.points); // v1.8.0 final guarantee
   for (let p = 0; p < w * h; p++) if (distOut[p] > bandPx) m[p] = 0;
   return m;
 }
@@ -1541,7 +1603,7 @@ function alphaMask(rgba, w, h) {
   return { mask, hasAlpha: true, coverage: count / n, transparentRatio, semiRatio: semi / n };
 }
 
-const api = { alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
