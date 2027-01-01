@@ -213,10 +213,10 @@ async function checkResume() {
       const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
       if (p) {
         await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
-        toast('حُدّث البرنامج إلى v2.7.0 ✅ واستُرجع مشروعك كما كان');
+        toast('حُدّث البرنامج إلى v2.8.0 ✅ واستُرجع مشروعك كما كان');
         return;
       }
-      toast('حُدّث البرنامج إلى v2.7.0 ✅');
+      toast('حُدّث البرنامج إلى v2.8.0 ✅');
     }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
@@ -481,7 +481,7 @@ async function runSegmentation(image) {
   try {
     let result = await segmentImage(target, null, job);
     segCheck(job);
-    if (result && !(segQuality && segQuality.golden)) { // v2.7.0 final guard: background zero
+    if (result && !(segQuality && segQuality.golden)) { // v2.8.0 final guard: background zero
       result = E.purgeBackground(result, target.rgba, target.w, target.h, posPoints);
       segQuality = E.maskQuality(result, target.rgba, target.w, target.h, { hand: handMask, points: posPoints });
     }
@@ -725,7 +725,7 @@ async function segmentImage(image, seed, job) {
       let early = await segmentOnServer(image, posPoints, job);
       if (early) early = E.refineMask(early, image.rgba, image.w, image.h, { points: posPoints }); // v2.7.0 backgrounds ignored entirely
       if (early && !E.maskQuality(early, image.rgba, image.w, image.h, { points: posPoints }).ok) {
-        early = null; if (!hadPoints) posPoints = []; // v2.7.0 auto re-separation: fall through, never ✅ with background
+        early = null; if (!hadPoints) posPoints = []; // v2.8.0 auto re-separation: fall through, never ✅ with background
       }
       if (early) {
         if (!posPoints.length) {
@@ -771,7 +771,7 @@ async function segmentImage(image, seed, job) {
     segStatus('جارٍ تحديد القطعة بأجزائها (' + posPoints.length + ' نقطة)…', 55);
     // v1.4.2: heavy segmentation on Ahmed's PC whenever it is available
     let serverMask = await segmentOnServer(image, posPoints, job);
-    if (serverMask) serverMask = E.refineMask(serverMask, image.rgba, image.w, image.h, { hand: handMask, points: posPoints }); // v2.7.0
+    if (serverMask) serverMask = E.refineMask(serverMask, image.rgba, image.w, image.h, { hand: handMask, points: posPoints }); // v2.8.0
     if (serverMask && !E.maskQuality(serverMask, image.rgba, image.w, image.h, { points: posPoints }).ok) serverMask = null; // v2.7.0 re-separate on device
     if (serverMask) {
       segQuality = E.maskQuality(serverMask, image.rgba, image.w, image.h, { hand: handMask, points: posPoints });
@@ -905,7 +905,7 @@ function pieceCropCanvas() {
   // v1.4.1: crop tightly to the piece bounds (+padding) so the preview
   // fills its frame; before, the full photo was drawn and the piece sat
   // small/cropped at the bottom under a huge empty checkerboard.
-  const box = E.maskBBox(mask, img.w, img.h, 0.015); // v2.7.0 tight crop, piece details fill frame
+  const box = E.maskBBox(mask, img.w, img.h, 0.015); // v2.8.0 tight crop, piece details fill frame
   if (!box) return null;
   const painted = E.inpaintSkin(img.rgba, mask, img.w, img.h); // no finger visible
   const cv = document.createElement('canvas'); cv.width = box.w; cv.height = box.h;
@@ -933,7 +933,7 @@ function drawPiece() {
   pctx.drawImage(crop, 0, 0);
   // fit inside the card preserving aspect, never cropped, height capped
   const availW = (cv.parentElement ? cv.parentElement.clientWidth - 32 : 560) || 560;
-  const maxH = Math.min(640, Math.round((window.innerHeight || 700) * 0.74)); // v2.7.0 larger detailed preview
+  const maxH = Math.min(640, Math.round((window.innerHeight || 700) * 0.74)); // v2.8.0 larger detailed preview
   const scale = Math.min(availW / crop.width, maxH / crop.height);
   cv.style.width = Math.max(120, Math.round(crop.width * scale)) + 'px';
   cv.style.height = Math.max(80, Math.round(crop.height * scale)) + 'px';
@@ -1706,8 +1706,8 @@ const viewer = (() => {
     float fill=max(dot(N,normalize(vec3(-0.65,-0.15,0.55))),0.0)*0.38;
     float rim=pow(1.0-max(N.z,0.0),2.2)*0.55;
     vec3 H=normalize(normalize(vec3(0.45,0.75,0.85))+vec3(0.0,0.0,1.0));
-    float spec=pow(max(dot(N,H),0.0),42.0)*0.12;
-    vec3 col=vc*(0.34+0.78*key+fill)+vec3(0.55,0.75,1.0)*rim*0.35+spec;
+    float spec=pow(max(dot(N,H),0.0),64.0)*0.34; // v2.8.0 metallic reference lighting
+    vec3 col=vc*(0.30+0.82*key+fill)+vec3(0.55,0.75,1.0)*rim*0.42+spec;
     gl_FragColor=vec4(min(col,vec3(1.0)),1.0); }`;
   function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
   const prog = gl.createProgram();
@@ -1775,7 +1775,7 @@ const viewer = (() => {
     const wpx = cv.clientWidth * dpr, hpx = (IS_IOS ? 320 : 420) * dpr;
     if (cv.width !== wpx || cv.height !== hpx) { cv.width = wpx; cv.height = hpx; }
     gl.viewport(0, 0, cv.width, cv.height);
-    gl.clearColor(0.02, 0.10, 0.26, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.clearColor(0.015, 0.06, 0.16, 1); // v2.8.0 dark reference background gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!count) return;
     gl.uniformMatrix4fv(locM, false, mat());
     { const cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry);
@@ -2063,7 +2063,7 @@ if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) e
    running, or a PC generation job is in flight. The project and the
    current screen are saved first and restored after the reload.
    Android keeps its native silent APK update, so file:// is skipped. */
-const APP_VERSION = '2.7.0';
+const APP_VERSION = '2.8.0';
 let pendingUpdateVersion = '', updateApplying = false;
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
 function isNewerVersion(a, b) {
