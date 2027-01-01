@@ -1,0 +1,469 @@
+/* SpCam3d engine — segmentation fallback, depth, watertight mesh, exporters.
+   Pure JS, runs in browser/WebView and Node (tests). للمبرمج: أحمد صبره 2027 */
+(function (global) {
+'use strict';
+
+/* ---------- segmentation (GrabCut-lite, seeded or automatic) ---------- */
+function colorStats(rgba, w, h, pick) {
+  let n = 0, mr = 0, mg = 0, mb = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (!pick(x, y)) continue;
+    const i = (y * w + x) * 4; mr += rgba[i]; mg += rgba[i + 1]; mb += rgba[i + 2]; n++;
+  }
+  if (!n) return { m: [128, 128, 128], v: [900, 900, 900] };
+  mr /= n; mg /= n; mb /= n;
+  let vr = 0, vg = 0, vb = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (!pick(x, y)) continue;
+    const i = (y * w + x) * 4;
+    vr += (rgba[i] - mr) ** 2; vg += (rgba[i + 1] - mg) ** 2; vb += (rgba[i + 2] - mb) ** 2;
+  }
+  const floor = 350;
+  return { m: [mr, mg, mb], v: [Math.max(vr / n, floor), Math.max(vg / n, floor), Math.max(vb / n, floor)] };
+}
+function logLik(rgba, i, s) {
+  let ll = 0;
+  for (let c = 0; c < 3; c++) {
+    const d = rgba[i + c] - s.m[c];
+    ll += -0.5 * (d * d / s.v[c] + Math.log(s.v[c]));
+  }
+  return ll;
+}
+/* multi-modal colour model: k-means (k=3) over sampled pixels */
+function colorModel(rgba, w, h, pick) {
+  const pts = [];
+  for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) {
+    if (!pick(x, y)) continue;
+    const i = (y * w + x) * 4; pts.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+  }
+  if (pts.length < 12) return [colorStats(rgba, w, h, pick)];
+  const K = 3;
+  let centres = [pts[0], pts[(pts.length / 3) | 0], pts[(2 * pts.length / 3) | 0]].map(p => p.slice());
+  let assign = new Int32Array(pts.length);
+  for (let it = 0; it < 12; it++) {
+    for (let n = 0; n < pts.length; n++) {
+      let best = 0, bd = 1e18;
+      for (let k = 0; k < K; k++) {
+        const d = (pts[n][0] - centres[k][0]) ** 2 + (pts[n][1] - centres[k][1]) ** 2 + (pts[n][2] - centres[k][2]) ** 2;
+        if (d < bd) { bd = d; best = k; }
+      }
+      assign[n] = best;
+    }
+    const sums = centres.map(() => [0, 0, 0, 0]);
+    for (let n = 0; n < pts.length; n++) { const s = sums[assign[n]]; s[0] += pts[n][0]; s[1] += pts[n][1]; s[2] += pts[n][2]; s[3]++; }
+    centres = sums.map((s, k) => s[3] ? [s[0] / s[3], s[1] / s[3], s[2] / s[3]] : centres[k]);
+  }
+  const comps = [];
+  for (let k = 0; k < K; k++) {
+    const members = pts.filter((_, n) => assign[n] === k);
+    if (members.length < 6) continue;
+    const m = centres[k], v = [0, 0, 0];
+    for (const p of members) for (let c = 0; c < 3; c++) v[c] += (p[c] - m[c]) ** 2;
+    for (let c = 0; c < 3; c++) v[c] = Math.max(v[c] / members.length, 220);
+    comps.push({ m, v, wgt: members.length / pts.length });
+  }
+  return comps.length ? comps : [colorStats(rgba, w, h, pick)];
+}
+function modelLik(rgba, i, model) {
+  let best = -1e18;
+  for (const s of model) best = Math.max(best, logLik(rgba, i, s) + Math.log(s.wgt || 1));
+  return best;
+}
+/* seed: {x,y} in pixels or null for automatic (centre prior).
+   Returns Uint8Array mask 0/1. */
+function segment(rgba, w, h, seed) {
+  const cx = seed ? seed.x : w / 2, cy = seed ? seed.y : h / 2;
+  const fr = Math.max(4, Math.min(w, h) * (seed ? 0.085 : 0.15));
+  // automatic: sample an annulus around centre (a gear's centre hole must not
+  // teach the model that skin/background is the piece)
+  let fg = seed
+    ? colorModel(rgba, w, h, (x, y) => (x - cx) ** 2 + (y - cy) ** 2 < fr * fr)
+    : colorModel(rgba, w, h, (x, y) => { const d = Math.hypot(x - cx, y - cy); return d > fr * 0.55 && d < fr * 1.5; });
+  const ring = Math.max(2, Math.min(w, h) * 0.05);
+  let bg = colorModel(rgba, w, h, (x, y) => x < ring || y < ring || x >= w - ring || y >= h - ring);
+  let mask = new Uint8Array(w * h);
+  const score = new Float32Array(w * h);
+  const maxD = Math.hypot(w, h) / 2;
+  const classify = () => {
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const p = y * w + x, i = p * 4;
+      let s = modelLik(rgba, i, fg) - modelLik(rgba, i, bg);
+      s += 1.1 * (1 - Math.hypot(x - cx, y - cy) / maxD); // centre/seed prior
+      score[p] = s; mask[p] = s > 0 ? 1 : 0;
+    }
+  };
+  classify();
+  // GrabCut-style re-estimation from current mask (eroded fg / outside bg)
+  for (let round = 0; round < 3; round++) {
+    const eroded = morph(mask, w, h, 'open');
+    const fgCount = eroded.reduce((a, b) => a + b, 0);
+    if (fgCount < 60) break;
+    fg = colorModel(rgba, w, h, (x, y) => eroded[y * w + x] === 1);
+    bg = colorModel(rgba, w, h, (x, y) => mask[y * w + x] === 0);
+    classify();
+  }
+  // mean-field smoothing iterations (spatial coherence, edge-aware)
+  for (let it = 0; it < 3; it++) {
+    const next = new Uint8Array(mask);
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const p = y * w + x, i = p * 4;
+      let nb = 0, cnt = 0;
+      const dirs = [p - 1, p + 1, p - w, p + w];
+      for (const q of dirs) {
+        const j = q * 4;
+        const dc = Math.abs(rgba[i] - rgba[j]) + Math.abs(rgba[i + 1] - rgba[j + 1]) + Math.abs(rgba[i + 2] - rgba[j + 2]);
+        const wgt = Math.exp(-dc / 60);
+        nb += wgt * (mask[q] ? 1 : -1); cnt += wgt;
+      }
+      next[p] = (score[p] + 2.2 * nb / Math.max(cnt, 1e-6)) > 0 ? 1 : 0;
+    }
+    mask = next;
+  }
+  mask = morph(mask, w, h, 'open');
+  mask = keepComponent(mask, w, h, Math.round(cx), Math.round(cy));
+  mask = morph(mask, w, h, 'close');
+  mask = keepComponent(mask, w, h, Math.round(cx), Math.round(cy));
+  return mask;
+}
+function morph(mask, w, h, op) {
+  const pass = (src, erode) => {
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = erode ? 1 : 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        const s = (xx < 0 || yy < 0 || xx >= w || yy >= h) ? 0 : src[yy * w + xx];
+        if (erode) v = Math.min(v, s); else v = Math.max(v, s);
+      }
+      out[y * w + x] = v;
+    }
+    return out;
+  };
+  return op === 'open' ? pass(pass(mask, true), false) : pass(pass(mask, false), true);
+}
+function keepComponent(mask, w, h, sx, sy) {
+  const label = new Int32Array(w * h).fill(-1);
+  const comps = [];
+  for (let s = 0; s < w * h; s++) {
+    if (!mask[s] || label[s] >= 0) continue;
+    const id = comps.length, stack = [s]; label[s] = id; let size = 0, hasSeed = false;
+    while (stack.length) {
+      const p = stack.pop(); size++;
+      const x = p % w, y = (p / w) | 0;
+      if (Math.abs(x - sx) <= 2 && Math.abs(y - sy) <= 2) hasSeed = true;
+      if (x > 0 && mask[p - 1] && label[p - 1] < 0) { label[p - 1] = id; stack.push(p - 1); }
+      if (x < w - 1 && mask[p + 1] && label[p + 1] < 0) { label[p + 1] = id; stack.push(p + 1); }
+      if (y > 0 && mask[p - w] && label[p - w] < 0) { label[p - w] = id; stack.push(p - w); }
+      if (y < h - 1 && mask[p + w] && label[p + w] < 0) { label[p + w] = id; stack.push(p + w); }
+    }
+    comps.push({ id, size, hasSeed });
+  }
+  if (!comps.length) return mask;
+  comps.sort((a, b) => (b.hasSeed - a.hasSeed) || (b.size - a.size));
+  const keep = comps[0].id, out = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) out[p] = label[p] === keep ? 1 : 0;
+  return out;
+}
+
+/* ---------- depth estimation ---------- */
+function distanceTransform(mask, w, h) {
+  const INF = 1e9, d = new Float32Array(w * h);
+  for (let p = 0; p < w * h; p++) d[p] = mask[p] ? INF : 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const p = y * w + x; if (!d[p]) continue;
+    if (x > 0) d[p] = Math.min(d[p], d[p - 1] + 1);
+    if (y > 0) d[p] = Math.min(d[p], d[p - w] + 1);
+    if (x > 0 && y > 0) d[p] = Math.min(d[p], d[p - w - 1] + 1.414);
+    if (x < w - 1 && y > 0) d[p] = Math.min(d[p], d[p - w + 1] + 1.414);
+  }
+  for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) {
+    const p = y * w + x; if (!d[p]) continue;
+    if (x < w - 1) d[p] = Math.min(d[p], d[p + 1] + 1);
+    if (y < h - 1) d[p] = Math.min(d[p], d[p + w] + 1);
+    if (x < w - 1 && y < h - 1) d[p] = Math.min(d[p], d[p + w + 1] + 1.414);
+    if (x > 0 && y < h - 1) d[p] = Math.min(d[p], d[p + w - 1] + 1.414);
+  }
+  return d;
+}
+function blur(src, w, h, r) {
+  if (r < 1) return src;
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0, n = 0;
+    for (let dx = -r; dx <= r; dx++) { const xx = Math.min(w - 1, Math.max(0, x + dx)); s += src[y * w + xx]; n++; }
+    tmp[y * w + x] = s / n;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0, n = 0;
+    for (let dy = -r; dy <= r; dy++) { const yy = Math.min(h - 1, Math.max(0, y + dy)); s += tmp[yy * w + x]; n++; }
+    out[y * w + x] = s / n;
+  }
+  return out;
+}
+/* depth profile 0..1 inside mask: domed by distance-to-edge + luminance detail */
+function estimateDepth(rgba, mask, w, h, detail) {
+  const dist = distanceTransform(mask, w, h);
+  let maxD = 0; for (let p = 0; p < w * h; p++) maxD = Math.max(maxD, dist[p]);
+  maxD = Math.max(maxD, 1);
+  const lum = new Float32Array(w * h);
+  let lmin = 255, lmax = 0;
+  for (let p = 0; p < w * h; p++) if (mask[p]) {
+    const i = p * 4, l = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+    lum[p] = l; lmin = Math.min(lmin, l); lmax = Math.max(lmax, l);
+  }
+  const lr = Math.max(lmax - lmin, 1);
+  let depth = new Float32Array(w * h);
+  for (let p = 0; p < w * h; p++) {
+    if (!mask[p]) { depth[p] = 0; continue; }
+    const dome = Math.pow(Math.min(dist[p] / (maxD * 0.55), 1), 0.65);
+    const det = (lum[p] - lmin) / lr;
+    depth[p] = Math.min(1, Math.max(0.06, (1 - detail) * dome + detail * (0.35 + 0.65 * det) * Math.min(1, dist[p] / 3)));
+  }
+  depth = blur(depth, w, h, 2);
+  for (let p = 0; p < w * h; p++) if (!mask[p]) depth[p] = 0;
+  return depth;
+}
+
+/* ---------- watertight heightfield mesh ---------- */
+/* opts: widthMM (real width of piece bbox), depthMM, baseMM, grid (max cells
+   on long side), smooth (0..1), flatBack. Returns positions/indices + stats. */
+function buildMesh(mask, depth, w, h, opts) {
+  opts = Object.assign({ widthMM: 60, depthMM: 12, baseMM: 2, grid: 150, smooth: 0.5 }, opts || {});
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (mask[y * w + x]) {
+    if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+  }
+  if (maxX < 0) throw new Error('empty mask');
+  const pieceW = maxX - minX + 1;
+  const margin = Math.max(2, Math.round(Math.max(maxX - minX, maxY - minY) * 0.03));
+  minX = Math.max(0, minX - margin); minY = Math.max(0, minY - margin);
+  maxX = Math.min(w - 1, maxX + margin); maxY = Math.min(h - 1, maxY + margin);
+  const bw = maxX - minX + 1, bh = maxY - minY + 1;
+  const step = Math.max(1, Math.ceil(Math.max(bw, bh) / opts.grid));
+  const nx = Math.floor((bw - 1) / step) + 1, ny = Math.floor((bh - 1) / step) + 1;
+  const mmPerPx = opts.widthMM / pieceW;
+  const heights = new Float32Array(nx * ny);
+  for (let gy = 0; gy < ny; gy++) for (let gx = 0; gx < nx; gx++) {
+    // average depth over the cell footprint
+    let s = 0, n = 0;
+    for (let dy = 0; dy < step; dy++) for (let dx = 0; dx < step; dx++) {
+      const x = Math.min(w - 1, minX + gx * step + dx), y = Math.min(h - 1, minY + gy * step + dy);
+      s += depth[y * w + x]; n++;
+    }
+    heights[gy * nx + gx] = s / n;
+  }
+  // Laplacian smoothing of heights
+  const passes = Math.round(opts.smooth * 6);
+  for (let it = 0; it < passes; it++) {
+    const src = Float32Array.from(heights);
+    for (let gy = 1; gy < ny - 1; gy++) for (let gx = 1; gx < nx - 1; gx++) {
+      const p = gy * nx + gx;
+      heights[p] = src[p] * 0.5 + 0.125 * (src[p - 1] + src[p + 1] + src[p - nx] + src[p + nx]);
+    }
+  }
+  const pos = [];
+  const cellMM = step * mmPerPx;
+  for (let gy = 0; gy < ny; gy++) for (let gx = 0; gx < nx; gx++) {
+    pos.push(gx * cellMM, (ny - 1 - gy) * cellMM, opts.baseMM + heights[gy * nx + gx] * opts.depthMM);
+  }
+  const idx = [];
+  for (let gy = 0; gy < ny - 1; gy++) for (let gx = 0; gx < nx - 1; gx++) {
+    const a = gy * nx + gx, b = a + 1, c = a + nx, d = c + 1;
+    idx.push(a, c, b, b, c, d);
+  }
+  // perimeter ring -> bottom fan (closed solid)
+  const ring = [];
+  for (let gx = 0; gx < nx; gx++) ring.push(gx);
+  for (let gy = 1; gy < ny; gy++) ring.push(gy * nx + nx - 1);
+  for (let gx = nx - 2; gx >= 0; gx--) ring.push((ny - 1) * nx + gx);
+  for (let gy = ny - 2; gy >= 1; gy--) ring.push(gy * nx);
+  const bottomStart = pos.length / 3;
+  for (const v of ring) pos.push(pos[v * 3], pos[v * 3 + 1], 0);
+  const centre = pos.length / 3;
+  pos.push((nx - 1) * cellMM / 2, (ny - 1) * cellMM / 2, 0);
+  for (let i = 0; i < ring.length; i++) {
+    const j = (i + 1) % ring.length;
+    const t0 = ring[i], t1 = ring[j], b0 = bottomStart + i, b1 = bottomStart + j;
+    idx.push(t0, t1, b1, t0, b1, b0);       // side wall
+    idx.push(b0, b1, centre);               // bottom fan
+  }
+  const positions = new Float32Array(pos), indices = new Uint32Array(idx);
+  return { positions, indices, stats: meshStats(positions, indices) };
+}
+function meshStats(positions, indices) {
+  let min = [1e18, 1e18, 1e18], max = [-1e18, -1e18, -1e18], vol = 0;
+  for (let i = 0; i < positions.length; i += 3)
+    for (let c = 0; c < 3; c++) { min[c] = Math.min(min[c], positions[i + c]); max[c] = Math.max(max[c], positions[i + c]); }
+  const edges = new Map();
+  const addEdge = (a, b) => { const k = a < b ? a + '_' + b : b + '_' + a; edges.set(k, (edges.get(k) || 0) + 1); };
+  for (let t = 0; t < indices.length; t += 3) {
+    const [a, b, c] = [indices[t], indices[t + 1], indices[t + 2]];
+    addEdge(a, b); addEdge(b, c); addEdge(c, a);
+    const ax = positions[a * 3], ay = positions[a * 3 + 1], az = positions[a * 3 + 2];
+    const bx = positions[b * 3], by = positions[b * 3 + 1], bz = positions[b * 3 + 2];
+    const cx = positions[c * 3], cy = positions[c * 3 + 1], cz = positions[c * 3 + 2];
+    vol += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
+  }
+  let open = 0; edges.forEach(v => { if (v !== 2) open++; });
+  return {
+    triangles: indices.length / 3, vertices: positions.length / 3,
+    sizeMM: [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
+    volumeMM3: Math.abs(vol), watertight: open === 0, openEdges: open
+  };
+}
+function faceNormal(p, a, b, c) {
+  const ux = p[b * 3] - p[a * 3], uy = p[b * 3 + 1] - p[a * 3 + 1], uz = p[b * 3 + 2] - p[a * 3 + 2];
+  const vx = p[c * 3] - p[a * 3], vy = p[c * 3 + 1] - p[a * 3 + 1], vz = p[c * 3 + 2] - p[a * 3 + 2];
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  const l = Math.hypot(nx, ny, nz) || 1;
+  return [nx / l, ny / l, nz / l];
+}
+
+/* ---------- exporters (return Uint8Array) ---------- */
+function exportSTL(mesh) {
+  const { positions: p, indices: idx } = mesh, tris = idx.length / 3;
+  const buf = new ArrayBuffer(84 + tris * 50), dv = new DataView(buf);
+  const head = 'SpCam3d - Ahmed Sabra 2027';
+  for (let i = 0; i < head.length; i++) dv.setUint8(i, head.charCodeAt(i));
+  dv.setUint32(80, tris, true);
+  let o = 84;
+  for (let t = 0; t < idx.length; t += 3) {
+    const [a, b, c] = [idx[t], idx[t + 1], idx[t + 2]];
+    const n = faceNormal(p, a, b, c);
+    for (const v of n) { dv.setFloat32(o, v, true); o += 4; }
+    for (const v of [a, b, c]) for (let k = 0; k < 3; k++) { dv.setFloat32(o, p[v * 3 + k], true); o += 4; }
+    dv.setUint16(o, 0, true); o += 2;
+  }
+  return new Uint8Array(buf);
+}
+function exportOBJ(mesh) {
+  const { positions: p, indices: idx } = mesh;
+  let s = '# SpCam3d - Ahmed Sabra 2027\n';
+  for (let i = 0; i < p.length; i += 3) s += `v ${p[i].toFixed(4)} ${p[i + 1].toFixed(4)} ${p[i + 2].toFixed(4)}\n`;
+  for (let t = 0; t < idx.length; t += 3) s += `f ${idx[t] + 1} ${idx[t + 1] + 1} ${idx[t + 2] + 1}\n`;
+  return new TextEncoder().encode(s);
+}
+function exportPLY(mesh) {
+  const { positions: p, indices: idx } = mesh;
+  const head = `ply\nformat binary_little_endian 1.0\ncomment SpCam3d - Ahmed Sabra 2027\nelement vertex ${p.length / 3}\nproperty float x\nproperty float y\nproperty float z\nelement face ${idx.length / 3}\nproperty list uchar int vertex_indices\nend_header\n`;
+  const hb = new TextEncoder().encode(head);
+  const buf = new ArrayBuffer(hb.length + p.length * 4 + (idx.length / 3) * 13);
+  const u8 = new Uint8Array(buf); u8.set(hb, 0);
+  const dv = new DataView(buf); let o = hb.length;
+  for (let i = 0; i < p.length; i++) { dv.setFloat32(o, p[i], true); o += 4; }
+  for (let t = 0; t < idx.length; t += 3) {
+    dv.setUint8(o, 3); o += 1;
+    for (let k = 0; k < 3; k++) { dv.setInt32(o, idx[t + k], true); o += 4; }
+  }
+  return u8;
+}
+function exportGLB(mesh) {
+  const { positions: p, indices: idx } = mesh;
+  const normals = new Float32Array(p.length);
+  for (let t = 0; t < idx.length; t += 3) {
+    const [a, b, c] = [idx[t], idx[t + 1], idx[t + 2]];
+    const n = faceNormal(p, a, b, c);
+    for (const v of [a, b, c]) for (let k = 0; k < 3; k++) normals[v * 3 + k] += n[k];
+  }
+  for (let i = 0; i < normals.length; i += 3) {
+    const l = Math.hypot(normals[i], normals[i + 1], normals[i + 2]) || 1;
+    normals[i] /= l; normals[i + 1] /= l; normals[i + 2] /= l;
+  }
+  let min = [1e18, 1e18, 1e18], max = [-1e18, -1e18, -1e18];
+  for (let i = 0; i < p.length; i += 3) for (let c = 0; c < 3; c++) {
+    min[c] = Math.min(min[c], p[i + c]); max[c] = Math.max(max[c], p[i + c]);
+  }
+  const binLen = p.byteLength + normals.byteLength + idx.byteLength;
+  const pad = (4 - binLen % 4) % 4;
+  const gltf = {
+    asset: { version: '2.0', generator: 'SpCam3d - Ahmed Sabra 2027' },
+    scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, name: 'SpCam3d' }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }] }],
+    materials: [{ pbrMetallicRoughness: { baseColorFactor: [0.15, 0.45, 0.95, 1], metallicFactor: 0.1, roughnessFactor: 0.6 } }],
+    buffers: [{ byteLength: binLen + pad }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: p.byteLength },
+      { buffer: 0, byteOffset: p.byteLength, byteLength: normals.byteLength },
+      { buffer: 0, byteOffset: p.byteLength + normals.byteLength, byteLength: idx.byteLength }
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: p.length / 3, type: 'VEC3', min, max },
+      { bufferView: 1, componentType: 5126, count: p.length / 3, type: 'VEC3' },
+      { bufferView: 2, componentType: 5125, count: idx.length, type: 'SCALAR' }
+    ]
+  };
+  let json = JSON.stringify(gltf);
+  while (json.length % 4) json += ' ';
+  const jb = new TextEncoder().encode(json);
+  const total = 12 + 8 + jb.length + 8 + binLen + pad;
+  const buf = new ArrayBuffer(total), dv = new DataView(buf), u8 = new Uint8Array(buf);
+  dv.setUint32(0, 0x46546C67, true); dv.setUint32(4, 2, true); dv.setUint32(8, total, true);
+  dv.setUint32(12, jb.length, true); dv.setUint32(16, 0x4E4F534A, true); u8.set(jb, 20);
+  const bo = 20 + jb.length;
+  dv.setUint32(bo, binLen + pad, true); dv.setUint32(bo + 4, 0x004E4942, true);
+  u8.set(new Uint8Array(p.buffer, p.byteOffset, p.byteLength), bo + 8);
+  u8.set(new Uint8Array(normals.buffer), bo + 8 + p.byteLength);
+  u8.set(new Uint8Array(idx.buffer, idx.byteOffset, idx.byteLength), bo + 8 + p.byteLength + normals.byteLength);
+  return u8;
+}
+/* minimal ZIP (store) writer for 3MF */
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c; }
+  return t;
+})();
+function crc32(u8) {
+  let c = -1;
+  for (let i = 0; i < u8.length; i++) c = (c >>> 8) ^ CRC_TABLE[(c ^ u8[i]) & 0xFF];
+  return (c ^ -1) >>> 0;
+}
+function zipStore(files) {
+  const enc = new TextEncoder(); const chunks = [], central = []; let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name), crc = crc32(f.data);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true);
+    lh.setUint32(14, crc, true); lh.setUint32(18, f.data.length, true); lh.setUint32(22, f.data.length, true);
+    lh.setUint16(26, name.length, true);
+    chunks.push(new Uint8Array(lh.buffer), name, f.data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true);
+    ch.setUint32(16, crc, true); ch.setUint32(20, f.data.length, true); ch.setUint32(24, f.data.length, true);
+    ch.setUint16(28, name.length, true); ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), name);
+    offset += 30 + name.length + f.data.length;
+  }
+  let cdSize = 0; central.forEach(c => cdSize += c.length);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+  const all = [...chunks, ...central, new Uint8Array(end.buffer)];
+  const total = all.reduce((s, c) => s + c.length, 0);
+  const out = new Uint8Array(total); let o = 0;
+  for (const c of all) { out.set(c, o); o += c.length; }
+  return out;
+}
+function export3MF(mesh) {
+  const { positions: p, indices: idx } = mesh;
+  let verts = '', tris = '';
+  for (let i = 0; i < p.length; i += 3)
+    verts += `<vertex x="${p[i].toFixed(4)}" y="${p[i + 1].toFixed(4)}" z="${p[i + 2].toFixed(4)}"/>`;
+  for (let t = 0; t < idx.length; t += 3)
+    tris += `<triangle v1="${idx[t]}" v2="${idx[t + 1]}" v3="${idx[t + 2]}"/>`;
+  const model = `<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="ar" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><metadata name="Title">SpCam3d</metadata><metadata name="Designer">Ahmed Sabra 2027</metadata><resources><object id="1" type="model"><mesh><vertices>${verts}</vertices><triangles>${tris}</triangles></mesh></object></resources><build><item objectid="1"/></build></model>`;
+  const types = `<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>`;
+  const rels = `<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>`;
+  const enc = new TextEncoder();
+  return zipStore([
+    { name: '[Content_Types].xml', data: enc.encode(types) },
+    { name: '_rels/.rels', data: enc.encode(rels) },
+    { name: '3D/3dmodel.model', data: enc.encode(model) }
+  ]);
+}
+const EXPORTERS = { stl: exportSTL, obj: exportOBJ, ply: exportPLY, glb: exportGLB, '3mf': export3MF };
+
+const api = { segment, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+if (typeof module !== 'undefined' && module.exports) module.exports = api;
+global.SpCamEngine = api;
+})(typeof window !== 'undefined' ? window : globalThis);

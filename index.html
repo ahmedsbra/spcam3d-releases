@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>SpCam3d — صورة إلى مجسّم ثلاثي الأبعاد</title>
+<meta name="theme-color" content="#0b5ed7">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,'Segoe UI',Tahoma,sans-serif;background:linear-gradient(160deg,#062a5e,#0b5ed7 55%,#0dcaf0);color:#fff;min-height:100dvh}
+header{padding:14px 16px 4px;display:flex;align-items:center;gap:10px}
+header img{width:46px;height:46px;border-radius:12px;box-shadow:0 4px 14px #0006}
+header h1{margin:0;font-size:24px;letter-spacing:.5px}
+header small{display:block;font-size:12px;opacity:.85;font-weight:400}
+main{padding:12px 14px 90px;max-width:640px;margin:auto}
+.card{background:#ffffff14;border:1px solid #ffffff2e;border-radius:18px;padding:16px;margin:12px 0;backdrop-filter:blur(6px)}
+.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:16px;margin:8px 0;border:0;border-radius:14px;background:#fff;color:#0b4fa8;font-size:17px;font-weight:700;cursor:pointer;box-shadow:0 4px 0 #083a7d,0 8px 18px #0004;transition:transform .06s,box-shadow .06s}
+.btn:active{transform:translateY(3px);box-shadow:0 1px 0 #083a7d,0 3px 8px #0004}
+.btn.alt{background:#0dcaf0;color:#04395e;box-shadow:0 4px 0 #087a94,0 8px 18px #0004}
+.btn.ghost{background:#ffffff22;color:#fff;box-shadow:0 4px 0 #0005}
+.btn.small{padding:11px;font-size:15px}
+.row{display:flex;gap:8px}.row .btn{flex:1}
+.screen{display:none}.screen.on{display:block}
+canvas.view{width:100%;border-radius:14px;background:#041e42;touch-action:none;display:block}
+label{font-size:14px;display:flex;justify-content:space-between;margin:12px 2px 4px}
+input[type=range]{width:100%;accent-color:#0dcaf0;height:32px}
+input[type=number],select{background:#fff;color:#0b4fa8;border:0;border-radius:10px;padding:10px;font-size:16px;width:110px;text-align:center;font-weight:700}
+.note{font-size:13px;line-height:1.7;opacity:.92}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:14px}
+.stats div{background:#0003;border-radius:10px;padding:9px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{padding:10px 14px;border-radius:999px;background:#ffffff22;border:1px solid #ffffff44;color:#fff;font-weight:700;cursor:pointer}
+.chip:active{transform:scale(.96)}
+.chip.on{background:#0dcaf0;color:#04395e}
+#upd{position:fixed;top:8px;left:8px;z-index:99;background:#04395ee6;color:#fff;border-radius:8px;padding:4px 9px;font-size:12px;display:none}
+#toast{position:fixed;bottom:22px;right:50%;transform:translateX(50%);background:#04395ef2;padding:12px 18px;border-radius:12px;display:none;z-index:99;font-size:15px;max-width:90vw;text-align:center}
+.proj{display:flex;gap:10px;align-items:center;background:#0003;border-radius:12px;padding:8px;margin:8px 0}
+.proj img{width:54px;height:54px;object-fit:cover;border-radius:9px}
+footer{text-align:center;font-size:12px;opacity:.8;padding:8px}
+video#cam{width:100%;border-radius:14px;background:#000}
+.seg-tools{display:flex;gap:8px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<div id="upd"></div>
+<header><img src="icon-192.png" alt=""><div><h1>SpCam3d<small>صوّر القطعة… واطبعها ثلاثية الأبعاد</small></h1></div></header>
+<main>
+<!-- HOME -->
+<section id="scr-home" class="screen on">
+  <div class="card">
+    <button class="btn" id="btn-camera">📷 تصوير مباشر بكاميرا الجوال</button>
+    <button class="btn alt" id="btn-gallery">🖼️ اختيار صورة من الجوال</button>
+    <button class="btn ghost" id="btn-projects">🗂️ مشاريعي</button>
+    <p class="note">ضع القطعة (ترس، مفتاح، أي قطعة) في يدك أو على سطح، وصوّرها من الأعلى بإضاءة جيدة. سيفصل البرنامج القطعة عن اليد والخلفية تلقائياً، ثم يحوّلها إلى مجسّم ناعم قابل للتدوير باللمس والتصدير للطابعة. كل المعالجة على جهازك، ولا تُرفع صورك لأي مكان.</p>
+  </div>
+  <div class="card note">💡 <b>للأبعاد الحقيقية:</b> صورة واحدة لا تعرف المقاس وحدها. ضع بطاقة بنكية (85.6 مم) أو مسطرة بجانب القطعة، أو أدخل عرض القطعة الحقيقي بالمليمتر في شاشة المجسّم فيُضبط المقاس عليه بدقة.</div>
+</section>
+
+<!-- CAMERA -->
+<section id="scr-cam" class="screen">
+  <div class="card">
+    <video id="cam" autoplay playsinline muted></video>
+    <button class="btn" id="btn-shoot">📸 التقط الصورة</button>
+    <button class="btn ghost small" data-back>رجوع</button>
+  </div>
+</section>
+
+<!-- SEGMENT -->
+<section id="scr-seg" class="screen">
+  <div class="card">
+    <b>فصل القطعة عن اليد والخلفية</b>
+    <p class="note" id="seg-status">جارٍ الفصل…</p>
+    <canvas id="seg-canvas" class="view"></canvas>
+    <p class="note">إن اختار البرنامج عنصراً غير مقصود، <b>المس القطعة المقصودة</b> في الصورة. وصحّح الحواف بالفرشاة عند الحاجة.</p>
+    <div class="seg-tools">
+      <button class="chip" id="tool-tap">👆 لمس القطعة</button>
+      <button class="chip" id="tool-add">➕ فرشاة إضافة</button>
+      <button class="chip" id="tool-erase">➖ فرشاة حذف</button>
+      <button class="chip" id="btn-multi">🖼️➕ صورة إضافية (عمق أفضل)</button>
+    </div>
+    <label>حجم الفرشاة <span id="brush-val">18</span></label>
+    <input type="range" id="brush" min="4" max="60" value="18">
+    <button class="btn" id="btn-build">🧊 حوّل إلى مجسّم 3D</button>
+    <button class="btn ghost small" data-back>صورة أخرى</button>
+  </div>
+</section>
+
+<!-- VIEWER -->
+<section id="scr-view" class="screen">
+  <div class="card">
+    <canvas id="gl" class="view" height="420"></canvas>
+    <p class="note">اسحب بإصبع للتدوير والشقلبة، وبإصبعين للتكبير والتحريك. نقرتان لإعادة العرض.</p>
+    <div class="row">
+      <button class="btn ghost small" id="btn-spin">🔄 تدوير تلقائي</button>
+      <button class="btn ghost small" id="btn-reset-view">🎯 إعادة العرض</button>
+    </div>
+  </div>
+  <div class="card">
+    <b>المقاس والشكل</b>
+    <label>عرض القطعة الحقيقي (مم) — المعايرة <input type="number" id="opt-width" min="5" max="400" step="0.5"></label>
+    <div class="chips">
+      <button class="chip" data-preset="85.6">بطاقة 85.6</button>
+      <button class="chip" data-preset="25">عملة ≈25</button>
+      <button class="chip" data-preset="50">50 مم</button>
+      <button class="chip" data-preset="100">100 مم</button>
+    </div>
+    <label>عمق / سماكة المجسّم (مم) <span id="depth-val"></span></label>
+    <input type="range" id="opt-depth" min="2" max="60" step="0.5">
+    <label>النعومة <span id="smooth-val"></span></label>
+    <input type="range" id="opt-smooth" min="0" max="100">
+    <label>تفاصيل السطح من الصورة <span id="detail-val"></span></label>
+    <input type="range" id="opt-detail" min="0" max="100">
+    <label>قاعدة مستوية للطباعة <input type="checkbox" id="opt-base-on" style="width:26px;height:26px"></label>
+    <label>سماكة القاعدة (مم) <span id="base-val"></span></label>
+    <input type="range" id="opt-base" min="0.6" max="8" step="0.2">
+    <label>جودة الشبكة
+      <select id="opt-grid"><option value="90">خفيفة</option><option value="150">عالية</option><option value="220">فائقة</option></select>
+    </label>
+    <div class="stats" id="stats"></div>
+    <p class="note">المجسّم مغلق تماماً (watertight) بقاعدة مستوية، جاهز للتقطيع والطباعة. العمق من صورة واحدة تقديري من الشكل والإضاءة؛ الصور الإضافية من زوايا قريبة تحسّنه.</p>
+  </div>
+  <div class="card">
+    <b>تصدير المجسّم</b>
+    <div class="row">
+      <button class="btn small" data-export="stl">STL للطابعة</button>
+      <button class="btn small alt" data-export="3mf">3MF</button>
+    </div>
+    <div class="row">
+      <button class="btn small ghost" data-export="obj">OBJ</button>
+      <button class="btn small ghost" data-export="ply">PLY</button>
+      <button class="btn small ghost" data-export="glb">GLB</button>
+    </div>
+    <button class="btn" id="btn-print">🖨️ إرسال لبرنامج التقطيع / الطابعة (STL)</button>
+    <button class="btn ghost small" id="btn-save-proj">💾 حفظ في مشاريعي</button>
+    <button class="btn ghost small" id="btn-back-seg">رجوع للفصل</button>
+  </div>
+</section>
+
+<!-- PROJECTS -->
+<section id="scr-projects" class="screen">
+  <div class="card"><b>مشاريعي</b><div id="proj-list"></div>
+  <button class="btn ghost small" data-back>رجوع</button></div>
+</section>
+<footer>SpCam3d v1.0.0 — للمبرمج: أحمد صبره 2027</footer>
+</main>
+<div id="toast"></div>
+<input type="file" id="file" accept="image/*" hidden>
+<input type="file" id="file-cam" accept="image/*" capture="environment" hidden>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
