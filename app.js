@@ -165,14 +165,71 @@ async function freeHeavyModels() {
   segHistory = segHistory.slice(-2);
 }
 
+/* v1.4.3: never decode a full-size photo into memory on iPhone.
+   Dimensions are read from the file header (first bytes only), then
+   the browser is asked for an already-resized bitmap; if that is
+   unsupported, downscale in halving steps releasing each bitmap. */
+async function imageHeaderSize(blob) {
+  try {
+    const b = new Uint8Array(await blob.slice(0, 262144).arrayBuffer());
+    if (b.length > 24 && b[0] === 0x89 && b[1] === 0x50) // PNG
+      return { w: (b[16]<<24)|(b[17]<<16)|(b[18]<<8)|b[19], h: (b[20]<<24)|(b[21]<<16)|(b[22]<<8)|b[23] };
+    if (b.length > 10 && b[0] === 0x47 && b[1] === 0x49) // GIF
+      return { w: b[6]|(b[7]<<8), h: b[8]|(b[9]<<8) };
+    if (b.length > 30 && b[0] === 0x52 && b[8] === 0x57) { // WebP VP8X
+      if (b[12] === 0x56 && b[15] === 0x58)
+        return { w: 1 + (b[24]|(b[25]<<8)|(b[26]<<16)), h: 1 + (b[27]|(b[28]<<8)|(b[29]<<16)) };
+    }
+    if (b[0] === 0xFF && b[1] === 0xD8) { // JPEG: walk markers to SOF
+      let i = 2;
+      while (i + 9 < b.length) {
+        if (b[i] !== 0xFF) { i++; continue; }
+        const m = b[i+1];
+        if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC)
+          return { h: (b[i+5]<<8)|b[i+6], w: (b[i+7]<<8)|b[i+8] };
+        const len = (b[i+2]<<8)|b[i+3]; if (len < 2) break; i += 2 + len;
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+let photoLoadSeq = 0;
 async function loadImageSource(source) {
-  const bmp = await createImageBitmap(source);
-  const maxDim = IS_IOS ? 256 : 640; // v1.4.2 strict Safari memory budget
-  const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-  const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
+  // cancel any background work while a photo is being prepared
+  const seq = ++photoLoadSeq;
+  if (typeof segJob !== 'undefined' && segJob && !segJob.done) cancelSegJob();
+  clearTimeout(saveTimer);
+  const maxDim = IS_IOS ? 256 : 640;
+  let bmp = null, target = null;
+  if (source && source.slice && source.size) {
+    const dim = await imageHeaderSize(source);
+    if (dim && dim.w > 0 && dim.h > 0) {
+      const sc = Math.min(1, maxDim / Math.max(dim.w, dim.h));
+      target = { w: Math.max(1, Math.round(dim.w * sc)), h: Math.max(1, Math.round(dim.h * sc)) };
+      if (sc < 1) {
+        try { bmp = await createImageBitmap(source, { resizeWidth: target.w, resizeHeight: target.h, resizeQuality: 'low' }); }
+        catch (e) { bmp = null; }
+      }
+    }
+  }
+  if (!bmp) bmp = await createImageBitmap(source);
+  if (seq !== photoLoadSeq) { if (bmp.close) bmp.close(); throw new Error('أُلغي تحميل الصورة'); }
+  // stepwise halving: peak memory stays near one intermediate, freed each step
+  let cur = bmp;
+  while (Math.max(cur.width, cur.height) > maxDim * 2) {
+    const hw = Math.ceil(cur.width / 2), hh = Math.ceil(cur.height / 2);
+    const hc = document.createElement('canvas'); hc.width = hw; hc.height = hh;
+    hc.getContext('2d').drawImage(cur, 0, 0, hw, hh);
+    if (cur.close) cur.close();
+    cur = hc;
+    await new Promise(r => setTimeout(r, 0)); // let Safari reclaim
+  }
+  const scale = Math.min(1, maxDim / Math.max(cur.width, cur.height));
+  const w = Math.max(1, Math.round(cur.width * scale)), h = Math.max(1, Math.round(cur.height * scale));
   const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
-  const ctx = cv.getContext('2d'); ctx.drawImage(bmp, 0, 0, w, h);
-  const rgba = ctx.getImageData(0, 0, w, h).data; if (bmp.close) bmp.close();
+  const ctx = cv.getContext('2d'); ctx.drawImage(cur, 0, 0, w, h);
+  if (cur.close) cur.close();
+  const rgba = ctx.getImageData(0, 0, w, h).data;
   return { rgba, w, h, canvas: cv };
 }
 async function onPhoto(file, isExtra) {
@@ -1188,12 +1245,18 @@ const viewer = (() => {
 $('btn-reset-view').onclick = () => viewer.reset();
 $('btn-spin').onclick = () => viewer.toggleSpin();
 
-checkResume();
+const SAFE_MODE = /[?&]safe=1/.test(location.search);
+if (SAFE_MODE) { show('scr-projects'); renderProjects(); } else checkResume();
 addEventListener('unhandledrejection', e => { try { toast('تعذّرت خطوة — عملك محفوظ في مشاريعي، أعد المحاولة.'); } catch (_) {} });
 addEventListener('error', e => { try { toast('حدث خطأ بسيط — الصفحة ما زالت تعمل، تابع أو أعد تحميلها.'); } catch (_) {} });
-if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
-  addEventListener('load', () => setTimeout(() =>
-    navigator.serviceWorker.register('sw.js').catch(() => {}), 1500));
+/* v1.4.3: NO service worker at all. An old SW could keep serving a
+   heavy stale shell and Safari crashed repeatedly. Unregister every
+   registration and delete every cache; pages always load fresh. */
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations()
+    .then(rs => Promise.all(rs.map(r => r.unregister()))).catch(() => {});
+}
+if (window.caches) caches.keys().then(ks => Promise.all(ks.map(k => caches.delete(k)))).catch(() => {});
 
 /* ---------- v1.3.0: free home server on Ahmed's own PC ----------
    Projects still save instantly on the phone first; then they sync to
@@ -1329,4 +1392,4 @@ async function serverGenerate() {
 if ($('btn-server-check')) $('btn-server-check').onclick = () => checkServer(true);
 if ($('btn-server-pull')) $('btn-server-pull').onclick = pullServerProjects;
 if ($('btn-server-gen')) $('btn-server-gen').onclick = serverGenerate;
-checkServer(false);
+if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) el.textContent='وضع الاسترجاع الآمن: لا نماذج ولا خادم — مشاريعك المحفوظة فقط.'; }

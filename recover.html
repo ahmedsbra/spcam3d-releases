@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpCam3d — الاسترجاع الآمن</title>
+<style>body{margin:0;font-family:system-ui,Tahoma,sans-serif;background:#062a5e;color:#fff;padding:16px}
+.card{background:#ffffff18;border:1px solid #ffffff33;border-radius:16px;padding:16px;margin:12px auto;max-width:640px}
+.btn{display:block;text-align:center;background:#0dcaf0;color:#04395e;font-weight:700;border-radius:12px;padding:15px;margin:10px 0;text-decoration:none;font-size:17px}
+.proj{display:flex;gap:10px;align-items:center;background:#0004;border-radius:12px;padding:8px;margin:8px 0}
+.proj img{width:54px;height:54px;object-fit:cover;border-radius:9px}</style></head>
+<body><div class="card"><h1>🛟 SpCam3d v1.4.3 — الاسترجاع الآمن</h1>
+<p>هذه الصفحة خفيفة جداً: لا نماذج ذكاء ولا معالجة. مشاريعك المحفوظة على هاتفك:</p>
+<div id="list">جارٍ قراءة المشاريع…</div>
+<a class="btn" href="./?safe=1&amp;v=1.4.3">فتح البرنامج في الوضع الآمن (المشاريع فقط)</a>
+<a class="btn" href="./?v=1.4.3">فتح البرنامج عادياً v1.4.3</a></div>
+<script>
+if ('serviceWorker' in navigator) navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.unregister())).catch(()=>{});
+if (window.caches) caches.keys().then(ks=>ks.forEach(k=>caches.delete(k))).catch(()=>{});
+var req=indexedDB.open('spcam3d',1);
+req.onsuccess=function(){var db=req.result;
+ try{var tx=db.transaction('projects','readonly');var g=tx.objectStore('projects').getAll();
+ g.onsuccess=function(){var list=(g.result||[]).sort(function(a,b){return b.updated-a.updated});
+  document.getElementById('list').innerHTML=list.length?list.map(function(p){
+   return '<div class="proj">'+(p.thumb?'<img src="'+p.thumb+'">':'')+'<div><b>'+p.name+'</b><br><small>'+new Date(p.updated).toLocaleString('ar')+'</small></div></div>'}).join('')
+   :'<p>لا مشاريع محفوظة على هذا الهاتف بعد.</p>';};
+ g.onerror=function(){document.getElementById('list').textContent='تعذّرت قراءة المشاريع.';};
+ }catch(e){document.getElementById('list').textContent='لا قاعدة مشاريع بعد.';}};
+req.onerror=function(){document.getElementById('list').textContent='تعذّرت قراءة المشاريع.';};
+</script></body></html>
