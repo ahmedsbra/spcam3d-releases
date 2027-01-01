@@ -512,10 +512,26 @@ function dilate(mask, w, h, n) {
   }
   return m;
 }
-function morphIter(mask, w, h, op, n) {
+function erode(mask, w, h, n) {
   let m = mask;
-  for (let i = 0; i < n; i++) m = morph(m, w, h, op);
+  for (let i = 0; i < n; i++) {
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = 1;
+      for (let dy = -1; dy <= 1 && v; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h || !m[yy * w + xx]) { v = 0; break; }
+      }
+      out[y * w + x] = v;
+    }
+    m = out;
+  }
   return m;
+}
+function morphIter(mask, w, h, op, n) {
+  // true opening/closing with depth n (repeating open() would not deepen)
+  return op === 'open' ? dilate(erode(mask, w, h, n), w, h, n)
+                       : erode(dilate(mask, w, h, n), w, h, n);
 }
 function components(mask, w, h) {
   const label = new Int32Array(w * h).fill(-1), comps = [];
@@ -652,7 +668,267 @@ function refineSalient(rgba, salient, w, h) {
   return postProcess(m, w, h, points[0]);
 }
 
-const api = { segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+/* ---------- v1.1.0: real hand mask, multi-part prompts, quality gate ----------
+   Hand Landmarker landmarks -> precise hand mask (capsules + palm polygon),
+   excluded from the piece. Multiple positive points (auto peaks + user taps)
+   are merged; a quality gate refuses a tiny/distorted mask instead of
+   claiming success. Holes containing skin/hand are NEVER filled (a finger
+   through a clamp loop stays a hole). */
+const HAND_CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],[0,17]];
+function pointInPolygon(x, y, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+    if (((yi > y) !== (yj > y)) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+/* hands: array of 21 landmarks {x,y} in 0..1. Returns Uint8Array hand mask. */
+function handMaskFromLandmarks(hands, w, h) {
+  const out = new Uint8Array(w * h);
+  if (!hands || !hands.length) return out;
+  for (const lm of hands) {
+    if (!lm || lm.length < 21) continue;
+    const P = lm.map(p => [p.x * w, p.y * h]);
+    const palmW = Math.hypot(P[5][0] - P[17][0], P[5][1] - P[17][1]) || Math.min(w, h) * 0.2;
+    const palm = [0, 1, 2, 5, 9, 13, 17].map(i => P[i]);
+    let minX = w, minY = h, maxX = 0, maxY = 0;
+    for (const [x, y] of P) { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
+    const pad = palmW * 0.35;
+    minX = Math.max(0, Math.floor(minX - pad)); maxX = Math.min(w - 1, Math.ceil(maxX + pad));
+    minY = Math.max(0, Math.floor(minY - pad)); maxY = Math.min(h - 1, Math.ceil(maxY + pad));
+    const fingerR = palmW * 0.16, palmR = palmW * 0.30;
+    for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
+      let inside = pointInPolygon(x, y, palm);
+      if (!inside) {
+        for (const [a, b] of HAND_CONNECTIONS) {
+          const ax = P[a][0], ay = P[a][1], bx = P[b][0], by = P[b][1];
+          const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy || 1;
+          let t = ((x - ax) * dx + (y - ay) * dy) / len2; t = Math.max(0, Math.min(1, t));
+          const d = Math.hypot(x - (ax + t * dx), y - (ay + t * dy));
+          const r = (a === 0 || b === 0 || a === 5 || a === 9 || a === 13 || a === 17) && t < 0.4 ? palmR : fingerR;
+          if (d < r) { inside = true; break; }
+        }
+      }
+      if (inside) out[y * w + x] = 1;
+    }
+  }
+  return out;
+}
+function mergeMasks(masks, w, h) {
+  const out = new Uint8Array(w * h);
+  for (const m of masks) if (m) for (let p = 0; p < w * h; p++) if (m[p]) out[p] = 1;
+  return out;
+}
+function maskStats(mask, w, h) {
+  let area = 0, minX = w, minY = h, maxX = -1, maxY = -1, border = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (mask[y * w + x]) {
+    area++; if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (x === 0 || y === 0 || x === w - 1 || y === h - 1) border++;
+  }
+  const { comps } = components(mask, w, h);
+  const largest = comps.length ? Math.max(...comps.map(c => c.size)) : 0;
+  const bbox = maxX >= 0 ? (maxX - minX + 1) * (maxY - minY + 1) : 0;
+  return { area, cov: area / (w * h), bbox: maxX >= 0 ? [minX, minY, maxX, maxY] : null,
+    solidity: bbox ? area / bbox : 0, comps: comps.length,
+    largestFrac: area ? largest / area : 0, borderFrac: area ? border / area : 0 };
+}
+/* Quality gate: a tiny dark fragment or a hand-filled blob must not pass. */
+function maskQuality(mask, rgba, w, h, opts) {
+  opts = opts || {};
+  const st = maskStats(mask, w, h);
+  const skin = opts.skin || skinMask(rgba, w, h);
+  let skinArea = 0, handArea = 0;
+  for (let p = 0; p < w * h; p++) if (mask[p]) {
+    if (skin[p]) skinArea++;
+    if (opts.hand && opts.hand[p]) handArea++;
+  }
+  const skinFrac = st.area ? skinArea / st.area : 0;
+  const handFrac = st.area ? handArea / st.area : 0;
+  const pts = opts.points || [];
+  const maskDil = pts.length ? dilate(mask, w, h, Math.max(2, Math.round(Math.min(w, h) / 70))) : mask;
+  const contains = pts.length ? pts.reduce((s, pt) =>
+    s + (maskDil[Math.min(h - 1, Math.floor(pt.y * h)) * w + Math.min(w - 1, Math.floor(pt.x * w))] ? 1 : 0), 0) / pts.length : 1;
+  const reasons = [];
+  if (st.cov < 0.02) reasons.push('tiny');
+  if (st.cov > 0.65) reasons.push('huge');
+  if (handFrac > 0.18) reasons.push('hand');
+  if (skinFrac > 0.42) reasons.push('skin');
+  if (st.largestFrac < 0.55 && pts.length < 2) reasons.push('fragmented');
+  if (contains < 0.6) reasons.push('misses-points');
+  if (st.solidity < 0.12) reasons.push('distorted');
+  let score = 1 - Math.abs(Math.log(Math.max(st.cov, 1e-4) / 0.16)) * 0.35
+    - 2.2 * handFrac - 1.1 * skinFrac + 0.35 * contains
+    + 0.25 * st.largestFrac + 0.2 * Math.min(st.solidity * 2, 1)
+    - 0.4 * st.borderFrac;
+  if (opts.iou != null) score += 0.5 * opts.iou;
+  return { ok: reasons.length === 0, reasons, score, cov: st.cov, skinFrac,
+    handFrac, contains, solidity: st.solidity, comps: st.comps,
+    largestFrac: st.largestFrac, area: st.area };
+}
+/* Clean a mask without distortion: drop hand + islands, fill only small
+   non-skin holes, snap the boundary band to local colour (light matting). */
+function refineMask(mask, rgba, w, h, opts) {
+  opts = opts || {};
+  const skin = opts.skin || skinMask(rgba, w, h);
+  let m = Uint8Array.from(mask);
+  if (opts.hand) {
+    const hd = dilate(opts.hand, w, h, Math.max(1, Math.round(Math.min(w, h) / 320)));
+    for (let p = 0; p < w * h; p++) if (hd[p]) m[p] = 0;
+  }
+  const it = Math.max(1, Math.round(Math.min(w, h) / 300));
+  m = morphIter(m, w, h, 'open', it);
+  // drop islands
+  let { label, comps } = components(m, w, h);
+  const total = comps.reduce((s, c) => s + c.size, 0);
+  const keepIds = new Set(comps.filter(c =>
+    c.size > Math.max(0.0015 * w * h, 0.02 * total)).map(c => c.id));
+  if (keepIds.size && keepIds.size < comps.length) {
+    const out = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) out[p] = keepIds.has(label[p]) ? 1 : 0;
+    m = out;
+  }
+  m = morphIter(m, w, h, 'close', it);
+  // fill holes ONLY if small and not skin/hand (finger through a loop stays)
+  const inv = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) inv[p] = m[p] ? 0 : 1;
+  const holes = components(inv, w, h);
+  const area = m.reduce((s, v) => s + v, 0);
+  const holeStats = new Map();
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const p = y * w + x, id = holes.label[p];
+    if (id < 0) continue;
+    let st = holeStats.get(id);
+    if (!st) { st = { border: false, skinN: 0, n: 0 }; holeStats.set(id, st); }
+    st.n++;
+    if (x === 0 || y === 0 || x === w - 1 || y === h - 1) st.border = true;
+    if (skin[p] || (opts.hand && opts.hand[p])) st.skinN++;
+  }
+  for (const c of holes.comps) {
+    if (c.size > Math.max(0.04 * Math.max(area, 1), 0.015 * w * h)) continue;
+    const st = holeStats.get(c.id);
+    if (!st || st.border || (st.skinN / Math.max(st.n, 1) > 0.25 && c.size > 0.012 * w * h)) continue;
+    for (let p = 0; p < w * h; p++) if (holes.label[p] === c.id) m[p] = 1;
+  }
+  // remove thin leakage tendrils: opening + reconstruction from point cores
+  {
+    const openIt = Math.max(2, Math.round(Math.min(w, h) / 150));
+    let core2 = morphIter(m, w, h, 'open', openIt);
+    const cc = components(core2, w, h);
+    const pts = opts.points || [];
+    const keepC = new Set(cc.comps.filter(c =>
+      c.size > 0.01 * Math.max(area, 1) ||
+      pts.some(pt => Math.hypot(c.cx / w - pt.x, c.cy / h - pt.y) < 0.12)).map(c => c.id));
+    if (keepC.size && keepC.size < cc.comps.length) {
+      const out = new Uint8Array(w * h);
+      for (let p = 0; p < w * h; p++) out[p] = keepC.has(cc.label[p]) ? 1 : 0;
+      core2 = out;
+    }
+    let rec = core2;
+    for (let i = 0; i < openIt + 2; i++) {
+      const dil = dilate(rec, w, h, 1);
+      let changed = false;
+      for (let p = 0; p < w * h; p++) {
+        const v = dil[p] && m[p] ? 1 : 0;
+        if (v !== rec[p]) changed = true;
+        rec[p] = v;
+      }
+      if (!changed) break;
+    }
+    // only accept reconstruction if it keeps most of the mask
+    const recArea = rec.reduce((a2, b) => a2 + b, 0);
+    if (recArea > 0.55 * area) m = rec;
+  }
+  // light edge matting: reclassify boundary band by colour distance
+  const core = morphIter(m, w, h, 'open', it + 1);
+  const ringOut = dilate(m, w, h, it + 2);
+  const fgM = colorModel(rgba, w, h, (x, y) => core[y * w + x] === 1);
+  const ringFar = dilate(m, w, h, it + 6);
+  const bgM = colorModel(rgba, w, h, (x, y) => ringOut[y * w + x] === 0 &&
+    ringFar[y * w + x] === 1);
+  const bandIn = morphIter(m, w, h, 'open', it);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const p = y * w + x;
+    if (!ringOut[p] || bandIn[p]) continue; // only the band
+    if (opts.hand && opts.hand[p]) { m[p] = 0; continue; }
+    const i = p * 4;
+    m[p] = modelLik(rgba, i, fgM) > modelLik(rgba, i, bgM) ? 1 : 0;
+  }
+  // final island drop
+  const fin = components(m, w, h);
+  const ftotal = fin.comps.reduce((s, c) => s + c.size, 0);
+  const fkeep = new Set(fin.comps.filter(c =>
+    c.size > Math.max(0.001 * w * h, 0.015 * ftotal)).map(c => c.id));
+  if (fkeep.size && fkeep.size < fin.comps.length) {
+    const out = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) out[p] = fkeep.has(fin.label[p]) ? 1 : 0;
+    m = out;
+  }
+  return m;
+}
+/* Auto multi-part prompts: salient minus skin minus hand, distance peaks
+   along each component (head + shaft + handle of a held tool), negatives
+   on hand/skin and background corners. */
+function candidatePointsV2(rgba, salient, w, h, hand) {
+  const skin = skinMask(rgba, w, h);
+  const scale = salient instanceof Uint8Array ? 1 / 255 : 1;
+  let cand = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++)
+    cand[p] = salient[p] * scale > 0.45 && !skin[p] && !(hand && hand[p]) ? 1 : 0;
+  cand = morphIter(cand, w, h, 'open', Math.max(1, Math.round(Math.min(w, h) / 260)));
+  const { label, comps } = components(cand, w, h);
+  const usable = comps.filter(c => c.size > 0.0015 * w * h &&
+      Math.hypot(c.cx / w - 0.5, c.cy / h - 0.5) < 0.52)
+    .map(c => ({ ...c, rank: c.size * (1.25 - Math.hypot(c.cx / w - 0.5, c.cy / h - 0.5)) }))
+    .sort((a, b) => b.rank - a.rank).slice(0, 3);
+  const dist = distanceTransform(cand, w, h);
+  const points = [];
+  for (const c of usable) {
+    const peaks = [];
+    const pixels = [];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++)
+      if (label[y * w + x] === c.id) pixels.push([dist[y * w + x], x, y]);
+    pixels.sort((a, b) => b[0] - a[0]);
+    for (const [d, x, y] of pixels) {
+      if (peaks.length >= 2) break;
+      if (peaks.every(q => Math.hypot(x / w - q.x, y / h - q.y) > 0.14))
+        peaks.push({ x: x / w, y: y / h });
+    }
+    points.push(...peaks);
+    if (points.length >= 5) break;
+  }
+  const candidate = new Uint8Array(w * h);
+  const keepIds = new Set(usable.map(c => c.id));
+  for (let p = 0; p < w * h; p++) candidate[p] = keepIds.has(label[p]) ? 1 : 0;
+  if (!points.length) points.push({ x: 0.5, y: 0.5 });
+  const negatives = [];
+  const negPool = [];
+  for (let y = 0; y < h; y += 3) for (let x = 0; x < w; x += 3) {
+    const p = y * w + x;
+    if ((hand && hand[p]) || (salient[p] * scale > 0.55 && skin[p]))
+      negPool.push({ x: x / w, y: y / h });
+  }
+  for (let n = 0; n < 4 && negPool.length; n++) {
+    let best = null, bs = -1e18;
+    for (const q of negPool) {
+      const dmin = Math.min(...points.concat(negatives)
+        .map(pt => Math.hypot(q.x - pt.x, q.y - pt.y)));
+      const score = dmin - 0.15 * Math.hypot(q.x - 0.5, q.y - 0.5);
+      if (score > bs) { bs = score; best = q; }
+    }
+    if (best && bs > 0.14) negatives.push(best); else break;
+  }
+  for (const c of [{ x: 0.04, y: 0.04 }, { x: 0.96, y: 0.04 }, { x: 0.04, y: 0.96 }, { x: 0.96, y: 0.96 }])
+    if (points.every(pt => Math.hypot(c.x - pt.x, c.y - pt.y) > 0.2) &&
+        salient[Math.floor(c.y * h) * w + Math.floor(c.x * w)] * scale < 0.4)
+      negatives.push(c);
+  return { points: points.slice(0, 6), negatives: negatives.slice(0, 6), candidate, skin };
+}
+
+const api = { handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
