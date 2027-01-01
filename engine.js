@@ -1593,6 +1593,110 @@ function fixMaskPolarity(mask,rgba,w,h,points){
   return info.candidate;
 }
 
+
+/* ---------- v2.9.0: focus on the WHOLE object, never its inner part ----------
+   Ahmed: "عند تصوير جسم اعمل فوكس فقط علي الجسم واحذف اي خلفيه
+   واختار الجسم كامل وليس جزء منه" — his transparent lighter was
+   selected as only the pink inner tank; the clear shell and purple
+   head stayed outside. A saturated inner core inside a transparent
+   shell leaves aligned shell evidence (tinted shell, dark edges,
+   coloured head/base) continuing along the object's own axis well
+   beyond the mask ends, inside the object's width corridor, while
+   background and skin do not. That evidence is detected, the shell
+   profile (centre + half-width per axis bin) is completed from it,
+   and the whole object — shell, head and base — is selected with
+   background and hand excluded. The quality gate refuses an
+   inner-part-only mask outright. */
+function wholeObjectInfo(mask,rgba,w,h,points){
+  const empty={suspect:false,extFrac:0,evidenceFrac:0};
+  if(!mask||!rgba)return empty;
+  const pa=principalAxis(mask,w,h);if(!pa||pa.aspect<1.7||pa.n<200)return empty;
+  const skin=strictSkinMask(rgba,w,h),bg=borderColourModel(rgba,w,h);
+  let mnA=1e18,mxA=-1e18,mnP=1e18,mxP=-1e18,satN=0;
+  const aq=(x,y)=>[(x-pa.cx)*pa.ax+(y-pa.cy)*pa.ay,(x-pa.cx)*pa.px+(y-pa.cy)*pa.py];
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!mask[p])continue;
+    const[a,q]=aq(x,y);mnA=Math.min(mnA,a);mxA=Math.max(mxA,a);mnP=Math.min(mnP,q);mxP=Math.max(mxP,q);
+    const i=p*4,mx=Math.max(rgba[i],rgba[i+1],rgba[i+2]),mn=Math.min(rgba[i],rgba[i+1],rgba[i+2]);
+    if(mx>0&&(mx-mn)/mx>0.36&&!skin[p])satN++;}
+  const len=mxA-mnA,wid=mxP-mnP,qc=(mnP+mxP)/2;
+  if(len<40||wid<10)return empty;
+  const satFrac=satN/pa.n;
+  if(satFrac<0.28)return Object.assign({},empty,{satFrac}); // coloured inner core only
+  const lumAt=p=>{const i=p*4;return .299*rgba[i]+.587*rgba[i+1]+.114*rgba[i+2];};
+  const ev=new Uint8Array(w*h);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;
+    if(mask[p]||skin[p])continue;
+    const[a,q]=aq(x,y);
+    if(a<mnA-len*1.15||a>mxA+len*1.15||Math.abs(q-qc)>wid*0.92)continue;
+    const i=p*4,r=rgba[i],g=rgba[i+1],b=rgba[i+2];
+    const mx=Math.max(r,g,b),mn=Math.min(r,g,b),sat=mx?(mx-mn)/mx:0;
+    const d=Math.hypot(r-bg.r,g-bg.g,b-bg.b);
+    let gr=0;const lum=lumAt(p);
+    if(x+1<w)gr=Math.max(gr,Math.abs(lum-lumAt(p+1)));
+    if(x>0)gr=Math.max(gr,Math.abs(lum-lumAt(p-1)));
+    if(y+1<h)gr=Math.max(gr,Math.abs(lum-lumAt(p+w)));
+    if(y>0)gr=Math.max(gr,Math.abs(lum-lumAt(p-w)));
+    // shell evidence: tinted clear plastic, its dark outline, or the
+    // coloured head/base — never plain background, never skin
+    if(d>34||gr>30)ev[p]=1;} // saturated bg (blue) is not evidence
+  const step=Math.max(2,len/64),nb=Math.ceil(len*3.3/step)+2,a0=mnA-len*1.15;
+  const bins=Array.from({length:nb},()=>({n:0,qs:[]}));
+  let evN=0;
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!ev[p])continue;
+    const[a,q]=aq(x,y),bi=Math.floor((a-a0)/step);
+    if(bi<0||bi>=nb)continue;bins[bi].n++;evN++;
+    if(bins[bi].qs.length<400)bins[bi].qs.push(q);}
+  const binAt=a=>Math.max(0,Math.min(nb-1,Math.floor((a-a0)/step)));
+  const dense=bi=>bins[bi].n>step*wid*0.16;
+  let loA=mnA,hiA=mxA;
+  for(let bi=binAt(mnA)-1,miss=0;bi>=0&&miss<3;bi--){
+    if(dense(bi)){loA=a0+bi*step;miss=0;}else miss++;}
+  for(let bi=binAt(mxA)+1,miss=0;bi<nb&&miss<3;bi++){
+    if(dense(bi)){hiA=a0+(bi+1)*step;miss=0;}else miss++;}
+  const extFrac=((mnA-loA)+(hiA-mxA))/len,evidenceFrac=evN/pa.n;
+  const suspect=extFrac>0.30&&evidenceFrac>0.30;
+  return{suspect,extFrac,evidenceFrac,satFrac,pa,mnA,mxA,mnP,mxP,loA,hiA,qc,len,wid,step,a0,bins,ev,skin};
+}
+function completeWholeObject(mask,rgba,w,h,points){
+  const info=wholeObjectInfo(mask,rgba,w,h,points);
+  if(!info.suspect)return mask;
+  const{pa,qc,len,wid,step,a0,bins,skin,loA,hiA}=info;
+  // shell profile per axis bin from evidence extremes, clamped to the
+  // object's own width so background beside the shell never joins
+  const prof=bins.map(b=>{
+    if(b.qs.length<6)return null;
+    const qs=b.qs.slice().sort((p,q)=>p-q);
+    let q1=qs[Math.floor(qs.length*0.04)],q2=qs[Math.floor(qs.length*0.96)];
+    q1=Math.max(q1,qc-wid*0.78);q2=Math.min(q2,qc+wid*0.78);
+    if(q2-q1<wid*0.45){const c=(q1+q2)/2;q1=c-wid*0.30;q2=c+wid*0.30;}
+    return{q1,q2};});
+  // interpolate profile across sparse bins (clear shell stretches)
+  let last=null;
+  for(let i=0;i<prof.length;i++){if(prof[i])last=prof[i];else if(last)prof[i]={...last};}
+  last=null;
+  for(let i=prof.length-1;i>=0;i--){if(prof[i])last=prof[i];else if(last)prof[i]={...last};}
+  const out=Uint8Array.from(mask);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;
+    if(out[p]||skin[p])continue;
+    const a=(x-pa.cx)*pa.ax+(y-pa.cy)*pa.ay,q=(x-pa.cx)*pa.px+(y-pa.cy)*pa.py;
+    if(a<loA||a>hiA)continue;
+    const bi=Math.max(0,Math.min(prof.length-1,Math.floor((a-a0)/step)));
+    const pr=prof[bi];if(!pr)continue;
+    if(q>=pr.q1&&q<=pr.q2)out[p]=1;}
+  let m=morphIter(out,w,h,'close',Math.max(1,Math.round(Math.min(w,h)/300)));
+  m=fillSmallHoles(m,w,h);
+  // keep the completed object and anything touching it; drop the rest
+  const{label,comps}=components(m,w,h);
+  if(comps.length>1){
+    const big=comps.reduce((a,b)=>b.size>a.size?b:a);
+    const keep=new Set(comps.filter(c=>c.id===big.id||c.size>0.10*big.size).map(c=>c.id));
+    const o2=new Uint8Array(w*h);
+    for(let p=0;p<w*h;p++)o2[p]=keep.has(label[p])?1:0;
+    m=o2;}
+  for(let p=0;p<w*h;p++)if(skin[p]&&!mask[p])m[p]=0; // hand never joins
+  return m;
+}
+
 /* Quality gate: a tiny dark fragment or a hand-filled blob must not pass. */
 function maskQuality(mask, rgba, w, h, opts) {
   opts = opts || {};
@@ -1636,14 +1740,17 @@ function maskQuality(mask, rgba, w, h, opts) {
   // v2.6.0: background selected, real object outside below = never ✅
   const polarity = polarityInfo(mask, rgba, w, h, pts);
   if (polarity.suspect) reasons.push('inverted-bg');
+  // v2.9.0: inner part only (pink tank without its clear shell) = never ✅
+  const whole = wholeObjectInfo(mask, rgba, w, h, pts);
+  if (whole.suspect) reasons.push('inner-part-only');
   let score = 1 - Math.abs(Math.log(Math.max(st.cov, 1e-4) / 0.16)) * 0.35
     - 2.2 * handFrac - 1.1 * skinFrac + 0.35 * contains
     + 0.25 * st.largestFrac + 0.2 * Math.min(st.solidity * 2, 1)
-    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 3.0 * bgSwallowFrac - 3.0 * bgResidualFrac - 2.2 * tableFrac - (polarity.suspect ? 3.0 : 0) - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
+    - 0.4 * st.borderFrac - 1.2 * detachedFrac - 3.0 * bgSwallowFrac - 3.0 * bgResidualFrac - 2.2 * tableFrac - (polarity.suspect ? 3.0 : 0) - (whole.suspect ? 3.0 : 0) - (st.cov > 0.30 ? (st.cov - 0.30) * 6 : 0);
   if (opts.iou != null) score += 0.5 * opts.iou;
   return { ok: reasons.length === 0, reasons, score, cov: st.cov, skinFrac,
     handFrac, contains, solidity: st.solidity, comps: st.comps, polarity,
-    largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac, bgResidualFrac, tableFrac };
+    largestFrac: st.largestFrac, area: st.area, detachedFrac, bgSwallowFrac, bgResidualFrac, tableFrac, whole };
 }
 /* ---------- v1.1.1: fingers/skin never inside the piece ----------
    Ahmed saw finger parts inside the lighter/tool masks. Skin is now
@@ -1849,6 +1956,14 @@ function refineMask(mask, rgba, w, h, opts) {
     return purgeBackground(fillSmallHoles(m2, w, h), rgba, w, h, opts.points); // v2.7.0
   }
   const skin = opts.skin || strictSkinMask(rgba, w, h);
+  const _preWhole = mask;
+  mask = completeWholeObject(mask, rgba, w, h, opts.points); // v2.9.0 whole object, not inner part
+  if (mask !== _preWhole) { // completed shell/head/base: light clean only,
+    // heavy matting/purge would eat the clear shell back to the inner part
+    let m3 = removeFingers(mask, rgba, w, h, { hand: opts.hand, skin, points: opts.points });
+    m3 = dropDetachedComponents(m3, w, h, opts.points);
+    return fillSmallHoles(m3, w, h);
+  }
   // v1.5.0 void guarantee: refinement may adjust the edge band only.
   // Pixels well outside the original mask (clamp void, background)
   // can never be regrown — server refine filled Ahmed's holder void.
@@ -2551,7 +2666,7 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, gearInfo, gearDepthCapMM, plateCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+const api = { wholeObjectInfo, completeWholeObject, purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, gearInfo, gearDepthCapMM, plateCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
