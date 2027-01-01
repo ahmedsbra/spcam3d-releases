@@ -2858,7 +2858,37 @@ function dragSelect(rgba, mask, path, w, h, mode) {
 }
 
 
-const api = { humanMask, humanInfo, filterHumanComponents, pointsAxis, farAxisInfo, dropFarAxisComponents, headOutsideInfo, completeAxisObject, trackTemplate, wholeObjectInfo, completeWholeObject, purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, gearInfo, gearDepthCapMM, plateCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
+/* v2.13.0 dense points: Ahmed — programs put very many points just by
+   swiping over the body, drawing its boundary with high precision and
+   lifting the whole body. denseBoundaryPoints returns hundreds of
+   contour points; denseSwipeSeeds samples a swipe path into many seeds. */
+function denseBoundaryPoints(mask, w, h, step) {
+  const pts = []; const s = Math.max(1, step || 2);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    if (mask[i] && (!mask[i-1] || !mask[i+1] || !mask[i-w] || !mask[i+w])) {
+      if ((x + y) % s === 0) pts.push({ x: x / w, y: y / h });
+    }
+  }
+  return pts;
+}
+function denseSwipeSeeds(path, w, h, maxSeeds) {
+  if (!path || path.length < 2) return [];
+  const seeds = []; const spacing = Math.max(6, Math.min(w, h) * 0.03);
+  let acc = spacing;
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i-1], b = path[i];
+    const d = Math.hypot(b.x - a.x, b.y - a.y); acc += d;
+    if (acc >= spacing) { acc = 0; seeds.push({ x: b.x / w, y: b.y / h }); }
+  }
+  const cap = maxSeeds || 28;
+  if (seeds.length <= cap) return seeds;
+  const out = [];
+  for (let i = 0; i < cap; i++) out.push(seeds[Math.floor(i * seeds.length / cap)]);
+  return out;
+}
+
+const api = { denseBoundaryPoints, denseSwipeSeeds, humanMask, humanInfo, filterHumanComponents, pointsAxis, farAxisInfo, dropFarAxisComponents, headOutsideInfo, completeAxisObject, trackTemplate, wholeObjectInfo, completeWholeObject, purgeBackground, backgroundResidualInfo, polarityInfo, fixMaskPolarity, extractObjectFromBackground, borderColourModel, flatThinInfo, flatDepthCapMM, gearInfo, gearDepthCapMM, plateCapMM, targetFocus, understandObject, meshQualityGate, tablePlaneInfo, stripTablePlane, dragSelect, alignDepthTo, maskCentroid, buildVolumeMesh, coverageReport, backgroundSwallowInfo, stripBackgroundSwallow, alphaMask, inpaintAddedColors, frameSharpness, selectOrbitFrames, silhouetteProfile, orbitThicknessRatio, resizeMaskNearest, alignMaskTo, fuseSilhouettes, fuseOrbitDepths, maskBBox, dropDetachedComponents, detachedInfo, backgroundNegatives, strictSkinMask, removeFingers, dropBoundarySkin, inpaintSkin, fillInteriorHoles, handMaskFromLandmarks, mergeMasks, maskStats, maskQuality, refineMask, candidatePointsV2, segment, skinMask, candidatePoints, chooseMask, postProcess, refineSalient, fillHoles, fillSmallHoles, components, morph, keepComponent, estimateDepth, buildMesh, meshStats, EXPORTERS, crc32, zipStore };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 global.SpCamEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);

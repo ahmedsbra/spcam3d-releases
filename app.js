@@ -213,10 +213,10 @@ async function checkResume() {
       const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
       if (p) {
         await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
-        toast('حُدّث البرنامج إلى v2.12.0 ✅ واستُرجع مشروعك كما كان');
+        toast('حُدّث البرنامج إلى v2.13.0 ✅ واستُرجع مشروعك كما كان');
         return;
       }
-      toast('حُدّث البرنامج إلى v2.12.0 ✅');
+      toast('حُدّث البرنامج إلى v2.13.0 ✅');
     }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
@@ -757,7 +757,7 @@ async function segmentImage(image, seed, job) {
       handLandmarks = hands;
       handMask = hands ? E.handMaskFromLandmarks(hands, image.w, image.h) : null;
       segCheck(job); segProgress(42, 'تم تحليل الصورة، جارٍ تحديد القطعة…');
-      // v2.12.0 human filter: any human component (hand/fingers/face)
+      // v2.13.0 human filter: any human component (hand/fingers/face)
       // is filtered out of the photo before modelling, always.
       const human = E.humanInfo(image.rgba, image.w, image.h, { hand: handMask });
       if (hands || human.present) segStatus('فلترة الصورة: استُبعد أي مكوّن بشري (يد/أصابع/وجه)، جارٍ فصل القطعة وحدها…', 45);
@@ -878,6 +878,12 @@ function drawSeg() {
     ctx.lineTo(f.center.x*img.w+f.axis.x*f.lengthPx/2,f.center.y*img.h+f.axis.y*f.lengthPx/2);ctx.stroke();
     ctx.fillStyle='#FFD60A';
     for(const q of f.boundaryPoints){ctx.beginPath();ctx.arc(q.x*img.w,q.y*img.h,Math.max(3,img.w*0.009),0,7);ctx.fill();}
+    // v2.13.0 dense points: hundreds of gold dots tracing the whole body
+    try { const dense = E.denseBoundaryPoints(mask, img.w, img.h, 2);
+      ctx.fillStyle = 'rgba(255,214,10,.95)';
+      for (const q of dense) { ctx.beginPath(); ctx.arc(q.x*img.w, q.y*img.h, Math.max(1.6, img.w*0.004), 0, 7); ctx.fill(); }
+      window.__densePoints = dense.length;
+    } catch(e) {}
     ctx.strokeStyle='#fff';ctx.lineWidth=2;
     ctx.beginPath();ctx.arc(f.center.x*img.w,f.center.y*img.h,Math.max(7,img.w*0.018),0,7);ctx.stroke();
   }
@@ -1053,7 +1059,11 @@ $('seg-canvas').addEventListener('pointermove', ev => {
     if (Math.hypot(q.x - last.x, q.y - last.y) > 3) { dragPath.push(q); drawSeg(); } return; }
   if (pressState && !pressState.lifted &&
       Math.hypot(ev.clientX - pressState.cx, ev.clientY - pressState.cy) > 14) {
-    clearTimeout(pressState.timer); pressState = null; // moved: not a press
+    // v2.13.0 dense swipe: passing over the body lays very many points
+    clearTimeout(pressState.timer);
+    dragPath = [{ x: pressState.x, y: pressState.y }];
+    pressState = null;
+    const q = segPointer(ev); dragPath.push(q); drawSeg();
   }
 });
 addEventListener('pointerup', () => {
@@ -1063,6 +1073,13 @@ addEventListener('pointerup', () => {
       pushHistory(); asmPush('قبل التحديد بالسحب');
       const r = E.dragSelect(img.rgba, mask, path, img.w, img.h, tool === 'drag-remove' ? 'remove' : 'add');
       mask = r.mask;
+      if (tool !== 'drag-remove') {
+        const seeds = E.denseSwipeSeeds(path, img.w, img.h, 28);
+        if (seeds.length) posPoints = seeds;
+        liftGlow = true; setTimeout(() => { liftGlow = false; drawSeg(); }, 900);
+        try { if (navigator.vibrate) navigator.vibrate([18, 40, 18]); } catch (e) {}
+        segStatus('✨ نقاط كثيفة على الجسم (' + seeds.length + ' بذرة) — رُفع الجسم كاملاً بحدود دقيقة ✅');
+      }
       segQuality = E.maskQuality(mask, img.rgba, img.w, img.h, { hand: handMask, points: posPoints });
       asmPush(tool === 'drag-remove' ? 'حذف بالسحب' : 'تحديد كامل الأجزاء بالسحب');
       drawSeg();
@@ -1933,7 +1950,7 @@ const viewer = (() => {
     void main(){ vn=nm*n; vc=c; gl_Position=m*vec4(p,1.0); }`;
   const fs = `precision mediump float; varying vec3 vn; varying vec3 vc;
     void main(){ vec3 N=normalize(vn);
-    // v2.12.0 reference look (Ahmed: gear after modelling must match the
+    // v2.13.0 reference look (Ahmed: gear after modelling must match the
     // reference shape): brushed-steel shading on a charcoal backdrop.
     float key=max(dot(N,normalize(vec3(-0.45,0.65,0.85))),0.0);
     float fill=max(dot(N,normalize(vec3(0.65,-0.25,0.55))),0.0)*0.30;
@@ -2012,7 +2029,7 @@ const viewer = (() => {
     const wpx = cv.clientWidth * dpr, hpx = (IS_IOS ? 320 : 420) * dpr;
     if (cv.width !== wpx || cv.height !== hpx) { cv.width = wpx; cv.height = hpx; }
     gl.viewport(0, 0, cv.width, cv.height);
-    gl.clearColor(0.085, 0.085, 0.095, 1); // v2.12.0 charcoal reference backdrop
+    gl.clearColor(0.085, 0.085, 0.095, 1); // v2.13.0 charcoal reference backdrop
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!count) return;
     gl.uniformMatrix4fv(locM, false, mat());
@@ -2301,7 +2318,7 @@ if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) e
    running, or a PC generation job is in flight. The project and the
    current screen are saved first and restored after the reload.
    Android keeps its native silent APK update, so file:// is skipped. */
-const APP_VERSION = '2.12.0';
+const APP_VERSION = '2.13.0';
 let pendingUpdateVersion = '', updateApplying = false;
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
 function isNewerVersion(a, b) {
@@ -2380,4 +2397,35 @@ if (/^https?:$/.test(location.protocol) && !SAFE_MODE) {
     if (!document.hidden) { if (pendingUpdateVersion) applyPendingUpdate(); else checkForUpdate(); }
   });
   addEventListener('online', checkForUpdate);
+}
+
+/* ---------- v2.13.0 native iPhone (VisionKit subject lift + native camera) ---------- */
+window.__nativePhoto = async (b64, mime, golden) => {
+  try {
+    const bin = atob(b64); const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: mime || 'image/jpeg' });
+    if (golden) await onCutoutBlob(blob); else await onPhoto(blob, false);
+    return true;
+  } catch (e) { toast('تعذّر استلام الصورة من الكاميرا الأصلية — عملك محفوظ، أعد المحاولة'); return false; }
+};
+window.__nativeSave = async () => {
+  try { saveSettings(); if (img) await saveProjectNow(mesh ? 'mesh' : mask ? 'seg' : 'photo'); return true; }
+  catch (e) { return false; }
+};
+if (window.SpCamNative && window.SpCamNative.isNative) {
+  const card = document.querySelector('#scr-home .card');
+  if (card) {
+    const b1 = document.createElement('button');
+    b1.className = 'btn'; b1.id = 'btn-native-lift';
+    b1.style.cssText = 'background:#FFD400;color:#3a2e00;font-size:19px;padding:16px;box-shadow:0 5px 0 #b79500';
+    b1.textContent = '✂️ رفع الجسم بآيفون — اضغط مطولاً على القطعة';
+    b1.onclick = () => window.SpCamNative.subjectLift();
+    const b2 = document.createElement('button');
+    b2.className = 'btn'; b2.id = 'btn-native-cam';
+    b2.textContent = '📷 كاميرا أصلية — فلاش وزوم وفوكس يتبع الجسم';
+    b2.onclick = () => window.SpCamNative.openCamera();
+    card.insertBefore(b2, card.children[1]);
+    card.insertBefore(b1, card.children[1]);
+  }
 }
