@@ -202,6 +202,21 @@ async function renderProjects() {
 }
 async function checkResume() {
   try {
+    // v2.2.0: after an automatic update reload, reopen the exact
+    // project/screen that was saved before updating.
+    let afterUpdate = null;
+    try { afterUpdate = JSON.parse(localStorage.getItem('spcam3d-after-update') || 'null'); } catch (e) {}
+    if (afterUpdate && Date.now() - (afterUpdate.ts || 0) < 10 * 60 * 1000) {
+      try { localStorage.removeItem('spcam3d-after-update'); } catch (e) {}
+      const all = (await idbAll() || []);
+      const p = all.find(q => q.id === afterUpdate.projectId) || all.sort((a, b) => b.updated - a.updated)[0];
+      if (p) {
+        await openProject(p, afterUpdate.screen === 'scr-view' && p.mask ? 'view' : 'seg');
+        toast('حُدّث البرنامج إلى v2.2.0 ✅ واستُرجع مشروعك كما كان');
+        return;
+      }
+      toast('حُدّث البرنامج إلى v2.2.0 ✅');
+    }
     const list = (await idbAll() || []).sort((a, b) => b.updated - a.updated);
     if (!list.length) return;
     const p = list[0], card = $('resume-card');
@@ -1980,3 +1995,93 @@ if ($('btn-server-check')) $('btn-server-check').onclick = () => checkServer(tru
 if ($('btn-server-pull')) $('btn-server-pull').onclick = pullServerProjects;
 if ($('btn-server-gen')) $('btn-server-gen').onclick = () => serverGenerate(false);
 if (!SAFE_MODE) checkServer(false); else { const el=$('server-status'); if(el) el.textContent='وضع الاسترجاع الآمن: لا نماذج ولا خادم — مشاريعك المحفوظة فقط.'; }
+
+/* ---------- v2.2.0: automatic update when a release is published ----------
+   Ahmed: «اجعل البرنامج يحدث عند نشر التحديث». The open PWA checks
+   version.json (no-store) on open, every 2 minutes, and whenever the
+   app returns to the foreground. A newer version reloads the app by
+   itself — no manual link, no closing the tab — but only at a safe
+   point: never while the camera is open, segmentation/processing is
+   running, or a PC generation job is in flight. The project and the
+   current screen are saved first and restored after the reload.
+   Android keeps its native silent APK update, so file:// is skipped. */
+const APP_VERSION = '2.2.0';
+let pendingUpdateVersion = '', updateApplying = false;
+function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
+function isNewerVersion(a, b) {
+  const x = versionParts(a), y = versionParts(b);
+  for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
+  return false;
+}
+function updateBusyReason() {
+  if (document.hidden) return 'hidden';
+  if (typeof camStream !== 'undefined' && camStream) return 'camera';
+  if (typeof segJob !== 'undefined' && segJob && !segJob.done) return 'processing';
+  try { if (localStorage.getItem('spcam3d-processing')) return 'processing'; } catch (e) {}
+  const job = $('job-box');
+  if (job && job.style.display !== 'none') {
+    const pct = parseInt(($('job-pct') || {}).textContent, 10);
+    if (!(pct >= 100)) return 'generating';
+  }
+  const seg = $('seg-progress');
+  if (seg && seg.style.display !== 'none') return 'processing';
+  return '';
+}
+async function applyPendingUpdate() {
+  if (!pendingUpdateVersion || updateApplying) return false;
+  if (updateBusyReason()) return false; // retry on the next check tick
+  updateApplying = true;
+  try {
+    saveSettings();
+    clearTimeout(saveTimer);
+    if (typeof burstPhotos !== 'undefined' && burstPhotos.length) await saveBurstProject();
+    else if (img) { await saveChain.catch(() => {}); await saveProjectNow(mesh ? 'mesh' : mask ? 'seg' : 'photo'); }
+    const screen = (document.querySelector('.screen.on') || {}).id || 'scr-home';
+    try {
+      localStorage.setItem('spcam3d-after-update', JSON.stringify({
+        projectId: currentProjectId, screen, from: APP_VERSION,
+        to: pendingUpdateVersion, ts: Date.now()
+      }));
+    } catch (e) {}
+    toast('⬇️ نُشر تحديث — جارٍ تحديث البرنامج إلى v' + pendingUpdateVersion + ' ومشروعك محفوظ…');
+    const u = $('upd');
+    if (u) { u.style.display = 'block'; u.textContent = '⬇ تحديث v' + pendingUpdateVersion; }
+    await sleep(900);
+    const url = new URL(location.href);
+    url.searchParams.set('v', pendingUpdateVersion);
+    url.searchParams.set('t', String(Date.now()));
+    location.replace(url.toString());
+    return true;
+  } catch (e) {
+    updateApplying = false;
+    console.warn('auto-update', e);
+    return false;
+  }
+}
+async function checkForUpdate() {
+  if (!/^https?:$/.test(location.protocol) || SAFE_MODE) return null;
+  try {
+    const r = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) return null;
+    const data = await r.json();
+    if (data && isNewerVersion(data.version, APP_VERSION)) {
+      pendingUpdateVersion = String(data.version).replace(/^v/, '');
+      await applyPendingUpdate();
+      return pendingUpdateVersion;
+    }
+  } catch (e) { /* offline: keep working, check again later */ }
+  return null;
+}
+window.__spcamUpdate = { APP_VERSION, isNewerVersion, updateBusyReason, checkForUpdate, applyPendingUpdate,
+  get pending() { return pendingUpdateVersion; },
+  set pending(v) { pendingUpdateVersion = v; } };
+if (/^https?:$/.test(location.protocol) && !SAFE_MODE) {
+  setTimeout(checkForUpdate, 2500);              // on open
+  setInterval(() => {                            // every 2 minutes
+    if (pendingUpdateVersion) applyPendingUpdate(); else checkForUpdate();
+  }, 120000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { if (pendingUpdateVersion) applyPendingUpdate(); else checkForUpdate(); }
+  });
+  addEventListener('online', checkForUpdate);
+}
