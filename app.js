@@ -29,6 +29,48 @@ let mesh = null;
 let tool = 'tap';
 let posPoints = [], negPoints = [], segHistory = [];
 let handMask = null, handLandmarks = null, segQuality = null, pieceWhite = false;
+/* v2.1.0 assembly preview/history: snapshots of mask+points+angles+
+   settings so السابق/التالي and تراجع عن التجسيم never lose photos. */
+let previewMode = false, finalApproved = false;
+let asmHistory = [], asmIndex = -1;
+function asmSnapshot(label) {
+  if (!img || !mask) return null;
+  return { label: label || 'حالة تجميع', mask: Uint8Array.from(mask),
+    pos: posPoints.map(q => ({ ...q })), neg: negPoints.map(q => ({ ...q })),
+    extraDepths: extraDepths.slice(), extraPhotos: extraPhotos.slice(),
+    settings: { ...settings } };
+}
+function asmPush(label) {
+  const snap = asmSnapshot(label); if (!snap) return;
+  asmHistory = asmHistory.slice(0, asmIndex + 1);
+  asmHistory.push(snap);
+  if (asmHistory.length > 12) asmHistory.shift();
+  asmIndex = asmHistory.length - 1;
+  asmNavLabel();
+}
+function asmNavLabel() {
+  const t = $('preview-title');
+  if (t) t.textContent = previewMode
+    ? '👁️ معاينة التجميع قبل التوليد النهائي — حالة ' + (asmIndex + 1) + ' من ' + Math.max(1, asmHistory.length)
+    : '✅ التجسيم النهائي المعتمد — حالة ' + (asmIndex + 1) + ' من ' + Math.max(1, asmHistory.length);
+  for (const id of ['btn-view-prev','btn-asm-prev']) { const b=$(id); if(b){b.disabled=asmIndex<=0;b.style.opacity=asmIndex<=0?.45:1;} }
+  for (const id of ['btn-view-next','btn-asm-next']) { const b=$(id); if(b){b.disabled=asmIndex>=asmHistory.length-1;b.style.opacity=asmIndex>=asmHistory.length-1?.45:1;} }
+}
+function asmRestore(idx, rebuildPreview) {
+  if (idx < 0 || idx >= asmHistory.length) return toast('لا حالة ' + (idx < asmIndex ? 'سابقة' : 'تالية'));
+  asmIndex = idx;
+  const snap = asmHistory[idx];
+  mask = Uint8Array.from(snap.mask); posPoints = snap.pos.map(q => ({ ...q }));
+  negPoints = snap.neg.map(q => ({ ...q }));
+  extraDepths = snap.extraDepths.slice(); extraPhotos = snap.extraPhotos.slice();
+  Object.assign(settings, snap.settings); saveSettings(); bindSettings();
+  segQuality = E.maskQuality(mask, img.rgba, img.w, img.h, { hand: handMask, points: posPoints });
+  asmNavLabel();
+  if ($('scr-view').classList.contains('on')) { rebuild(previewMode); viewer.reset(); }
+  else drawSeg();
+  toast('حالة التجميع ' + (idx + 1) + ' من ' + asmHistory.length + ': ' + snap.label);
+  autosave('seg');
+}
 function pushHistory() {
   if (!mask) return;
   segHistory.push({ mask: Uint8Array.from(mask), pos: posPoints.map(q => ({ ...q })),
@@ -289,7 +331,7 @@ async function onPhoto(file, isExtra) {
       advanceAngle();
       return;
     }
-    img = loaded; extraDepths = []; extraPhotos = []; posPoints = []; negPoints = []; segHistory = []; handMask = null; handLandmarks = null; segQuality = null;
+    img = loaded; extraDepths = []; extraPhotos = []; posPoints = []; negPoints = []; segHistory = []; asmHistory = []; asmIndex = -1; previewMode = false; finalApproved = false; handMask = null; handLandmarks = null; segQuality = null;
     mask = null; mesh = null; if (!window.__keepProject) { currentProjectId = null; currentProjectName = ''; } window.__keepProject = false;
     show('scr-seg');
     segStatus('حُفظت صورتك في مشاريعي فوراً ✅ جارٍ فصل القطعة…');
@@ -770,6 +812,12 @@ function drawSeg() {
     if (mask[p] && (!mask[p - 1] || !mask[p + 1] || !mask[p - img.w] || !mask[p + img.w]))
       ctx.fillRect(x, y, liftGlow ? 3.2 : 1.6, liftGlow ? 3.2 : 1.6);
   }
+  if (dragPath && dragPath.length > 1) { // v2.1.0 drag-select lasso
+    ctx.beginPath(); ctx.moveTo(dragPath[0].x, dragPath[0].y);
+    for (const q of dragPath) ctx.lineTo(q.x, q.y);
+    ctx.strokeStyle = tool === 'drag-remove' ? '#ff2e63' : '#7CFC9B';
+    ctx.lineWidth = Math.max(3, img.w * 0.008); ctx.setLineDash([10, 7]); ctx.stroke(); ctx.setLineDash([]);
+  }
   // numbered positive points + hand landmarks
   posPoints.forEach((pt, i) => {
     const x = pt.x * img.w, y = pt.y * img.h;
@@ -855,6 +903,7 @@ function segPointer(ev) {
 }
 let brushing = false;
 let liftGlow = false;
+let dragPath = null; // v2.1.0
 async function segTap(x, y) {
   if (tool === 'tap') {
     const pt = { x: x / img.w, y: y / img.h };
@@ -926,6 +975,7 @@ $('seg-canvas').addEventListener('pointerdown', ev => {
   if (!img) return;
   const { x, y } = segPointer(ev);
   if (tool === 'add' || tool === 'erase') { pushHistory(); brushing = true; brushAt(x, y); return; }
+  if (tool === 'drag-add' || tool === 'drag-remove') { dragPath = [{ x, y }]; return; }
   pressState = { x, y, cx: ev.clientX, cy: ev.clientY, lifted: false,
     timer: setTimeout(() => {
       if (!pressState) return;
@@ -934,18 +984,34 @@ $('seg-canvas').addEventListener('pointerdown', ev => {
     }, 550) };
 });
 $('seg-canvas').addEventListener('pointermove', ev => {
+  if (dragPath) { const q = segPointer(ev); const last = dragPath[dragPath.length - 1];
+    if (Math.hypot(q.x - last.x, q.y - last.y) > 3) { dragPath.push(q); drawSeg(); } return; }
   if (pressState && !pressState.lifted &&
       Math.hypot(ev.clientX - pressState.cx, ev.clientY - pressState.cy) > 14) {
     clearTimeout(pressState.timer); pressState = null; // moved: not a press
   }
 });
 addEventListener('pointerup', () => {
+  if (dragPath) {
+    const path = dragPath; dragPath = null;
+    if (path.length > 2 && img && mask) {
+      pushHistory(); asmPush('قبل التحديد بالسحب');
+      const r = E.dragSelect(img.rgba, mask, path, img.w, img.h, tool === 'drag-remove' ? 'remove' : 'add');
+      mask = r.mask;
+      segQuality = E.maskQuality(mask, img.rgba, img.w, img.h, { hand: handMask, points: posPoints });
+      asmPush(tool === 'drag-remove' ? 'حذف بالسحب' : 'تحديد كامل الأجزاء بالسحب');
+      drawSeg();
+      toast(r.changed ? (tool === 'drag-remove' ? 'حُذف بالسحب ↩️ السابق/التالي للتنقل' : 'اختيرت أجزاء القطعة بالسحب ✅ اسحب مرة أخرى لبقية الأجزاء') : 'لم يتغير شيء — اسحب حول القطعة نفسها أو عبر أجزائها');
+      autosave('seg');
+    } else drawSeg();
+    return;
+  }
   if (!pressState) return;
   clearTimeout(pressState.timer);
   const st = pressState; pressState = null;
   if (!st.lifted) segTap(st.x, st.y); // short tap: points as before
 });
-addEventListener('pointercancel', () => {
+addEventListener('pointercancel', () => { dragPath = null;
   if (pressState) { clearTimeout(pressState.timer); pressState = null; }
 });
 let brushRaf = false;
@@ -962,7 +1028,7 @@ function brushAt(x, y) {
 }
 function setTool(t) {
   tool = t;
-  for (const [id, name] of [['tool-tap', 'tap'], ['tool-remove', 'remove'], ['tool-add', 'add'], ['tool-erase', 'erase']])
+  for (const [id, name] of [['tool-tap', 'tap'], ['tool-remove', 'remove'], ['tool-add', 'add'], ['tool-erase', 'erase'], ['tool-drag-add', 'drag-add'], ['tool-drag-remove', 'drag-remove']])
     $(id).classList.toggle('on', name === t);
 }
 $('tool-tap').onclick = () => setTool('tap');
@@ -983,12 +1049,16 @@ $('btn-reanalyze').onclick = async () => {
 $('btn-piece-bg').onclick = () => { pieceWhite = !pieceWhite; drawPiece(); };
 $('btn-save-png').onclick = savePiecePng;
 $('tool-add').onclick = () => setTool('add');
+$('tool-drag-add').onclick = () => { setTool('drag-add'); toast('🖐️ اسحب حول القطعة أو عبر كل أجزائها ثم ارفع إصبعك لاختيارها دفعة واحدة'); };
+$('tool-drag-remove').onclick = () => { setTool('drag-remove'); toast('🖐️ اسحب حول الجزء الزائد ثم ارفع إصبعك لحذفه'); };
+for (const id of ['btn-asm-prev','btn-view-prev']) { const b=$(id); if(b) b.onclick=()=>asmRestore(asmIndex-1); }
+for (const id of ['btn-asm-next','btn-view-next']) { const b=$(id); if(b) b.onclick=()=>asmRestore(asmIndex+1); }
 $('tool-erase').onclick = () => setTool('erase');
 setTool('tap');
 $('brush').oninput = e => $('brush-val').textContent = e.target.value;
 
 /* ---------- build mesh ---------- */
-function rebuild() {
+function rebuild(preview) {
   if (!img || !mask) return;
   // v1.6.0 multi-view: silhouette union adds parts seen only from other
   // angles; orbit depth fusion weights side views (true thickness) most
@@ -1011,7 +1081,7 @@ function rebuild() {
   try {
     mesh = E.buildVolumeMesh(views, {
       widthMM: settings.width, depthMM: Math.max(settings.depth, settings.width * 0.35),
-      grid: IS_IOS ? 92 : 118, smooth: settings.smooth / 100, detail: settings.detail / 100
+      grid: preview ? (IS_IOS ? 64 : 84) : (IS_IOS ? 92 : 118), smooth: settings.smooth / 100, detail: settings.detail / 100
     });
   } catch (err) {
     let depth = E.estimateDepth(img.rgba, buildMask, img.w, img.h, settings.detail / 100);
@@ -1019,7 +1089,7 @@ function rebuild() {
     mesh = E.buildMesh(buildMask, depth, img.w, img.h, {
       widthMM: settings.width, depthMM: settings.depth,
       baseMM: settings.baseOn ? settings.base : 0.4,
-      grid: IS_IOS ? Math.min(settings.grid, 170) : settings.grid, smooth: settings.smooth / 100, rgba: buildRgba
+      grid: preview ? 90 : (IS_IOS ? Math.min(settings.grid, 170) : settings.grid), smooth: settings.smooth / 100, rgba: buildRgba
     });
   }
   const s = mesh.stats;
@@ -1030,22 +1100,40 @@ function rebuild() {
     `<div>صلاحية الطباعة<br><b>${s.watertight ? '✅ مغلق تماماً' : '⚠️ حواف مفتوحة ' + s.openEdges}</b></div>` +
     `<div>تغطية الزوايا<br><b>${E.coverageReport([0, ...extraDepths.map(e => e.angleDeg || 0)]).percent}٪ — ${E.coverageReport([0, ...extraDepths.map(e => e.angleDeg || 0)]).hint}</b></div>`;
   viewer.setMesh(mesh);
-  autosave('mesh');
+  asmNavLabel();
+  autosave(preview ? 'seg' : 'mesh');
 }
 $('btn-build').onclick = async () => {
+  // v2.1.0: assembly PREVIEW first — rotate/move/zoom and verify the
+  // final shape BEFORE any final generation (no PC job yet).
   const cov = E.coverageReport([0, ...extraDepths.map(e => e.angleDeg || 0)]);
-  if (!cov.backComplete) toast('🧊 ' + cov.hint + ' — أبني الآن بجسم مكتمل، وأضف الظهر متى شئت');
-  segStatus('حُفظ الفصل في مشاريعي ✅ جارٍ بناء المجسّم الحجمي المكتمل…');
+  previewMode = true; finalApproved = false;
+  asmPush('معاينة تجميع (' + (extraDepths.length + 1) + ' صورة، تغطية ' + cov.percent + '٪)');
+  segStatus('حُفظت صورك في مشاريعي ✅ جارٍ تجهيز معاينة التجميع…');
   await saveProjectNow('seg').catch(() => {});
-  await freeHeavyModels(); // Safari: models out before viewer
+  await freeHeavyModels();
   show('scr-view');
-  // v1.5.0: generation on Ahmed's PC by default, phone only displays;
-  // balanced phone mesh is the instant preview + offline fallback.
-  rebuild(); viewer.reset();
+  rebuild(true); viewer.reset(); asmNavLabel();
+  const ps = $('preview-status');
+  if (ps) ps.textContent = '👁️ هذه معاينة تجميع سريعة من ' + (extraDepths.length + 1) + ' صورة (تغطية ' + cov.percent + '٪ — ' + cov.hint + '). لفّها وحرّكها وكبّرها بإصبعين وتأكد من الشكل النهائي من جميع الزوايا. إن لم يعجبك التجميع: السابق/التالي بين الحالات، أو تراجع عن التجسيم للعودة لصورك وتعديل التحديد بالسحب. وإن صحّ الشكل اضغط «اعتمد وولّد التجسيم النهائي».';
+  toast('👁️ معاينة التجميع جاهزة — لفّ المجسّم وتأكد قبل التوليد النهائي');
+};
+$('btn-approve-final').onclick = async () => {
+  previewMode = false; finalApproved = true;
+  asmPush('تجسيم نهائي معتمد');
+  rebuild(false); viewer.reset(); asmNavLabel();
+  const ps = $('preview-status');
+  if (ps) ps.textContent = '✅ اعتمدت الشكل — هذا التجسيم النهائي، ويُولَّد الآن على كمبيوترك بدقة عالية إن كان متاحاً.';
   const h = await checkServer(false);
   if (h && serverVersion >= '1.5.0') serverGenerate(true);
-  else if (h) toast('مجسّم الهاتف المتوازن معروض ✅ لتفعيل توليد كمبيوترك وافق على تحديث خادمه إلى v1.5.0');
-  else toast('كمبيوترك غير متاح — مجسّم هاتف متوازن يحفظ الحواف، وسيولّد على الكمبيوتر عند عودته');
+  else toast(h ? 'التجسيم النهائي على الهاتف جاهز ✅' : 'كمبيوترك غير متاح — التجسيم النهائي على الهاتف جاهز للتصدير');
+};
+$('btn-undo-assembly').onclick = () => {
+  // undo modelling/assembly, back to photos+segmentation, nothing lost
+  previewMode = false; finalApproved = false; mesh = null;
+  if (asmIndex > 0) asmRestore(asmIndex - 1);
+  show('scr-seg'); drawSeg(); asmNavLabel();
+  toast('↩️ تراجعت عن التجسيم — صورك وتحديدك محفوظة، عدّل بالسحب أو أعد المعاينة');
 };
 $('btn-back-seg').onclick = () => show('scr-seg');
 
@@ -1074,8 +1162,8 @@ function settingsChanged() {
   settings.grid = +$('opt-grid').value;
   saveSettings(); bindSettings(); autosave(mesh ? 'mesh' : 'seg');
   clearTimeout(rebuildTimer); rebuildTimer = setTimeout(() => {
-    rebuild();
-    if (serverOnline && serverVersion >= '1.5.0' && img && mask) {
+    rebuild(previewMode);
+    if (!previewMode && finalApproved && serverOnline && serverVersion >= '1.5.0' && img && mask) {
       clearTimeout(window.__srvTimer);
       window.__srvTimer = setTimeout(() => serverGenerate(true), 1200);
     }
