@@ -52,32 +52,194 @@ function resizeDepth(d, w, h, tw, th) {
     out[y * tw + x] = d[Math.min(h - 1, (y * h / th) | 0) * w + Math.min(w - 1, (x * w / tw) | 0)];
   return out;
 }
-/* Native AI segmentation (Android ONNX U2Net / iOS Vision) when available,
-   otherwise the built-in GrabCut engine. */
-function segmentImage(image, seed) {
-  return new Promise(resolve => {
-    if (window.SpCamNative && window.SpCamNative.segmentAI && !seed) {
-      const id = 'seg' + Date.now();
-      window[id] = b64 => {
-        delete window[id];
-        if (!b64) return resolve(E.segment(image.rgba, image.w, image.h, seed));
-        const bin = atob(b64), out = new Uint8Array(image.w * image.h);
-        // native returns mask at its own size prefixed by 4-byte w,h
-        const nw = bin.charCodeAt(0) | (bin.charCodeAt(1) << 8), nh = bin.charCodeAt(2) | (bin.charCodeAt(3) << 8);
-        for (let y = 0; y < image.h; y++) for (let x = 0; x < image.w; x++) {
-          const sx = Math.min(nw - 1, (x * nw / image.w) | 0), sy = Math.min(nh - 1, (y * nh / image.h) | 0);
-          out[y * image.w + x] = bin.charCodeAt(4 + sy * nw + sx) > 110 ? 1 : 0;
-        }
-        resolve(E.keepComponent(E.morph(out, image.w, image.h, 'close'), image.w, image.h, image.w >> 1, image.h >> 1));
-      };
+/* ---------- AI segmentation v1.0.1 ----------
+   U2Net salient (hand+piece) -> subtract skin -> prompt points -> SlimSAM
+   piece silhouette. Browser/PWA: ONNX Runtime Web (WASM, single thread for
+   Safari) + models hosted with the app, cached after first download.
+   Android: same models natively via the bridge. Fallbacks: native salient
+   refined by skin subtraction, then GrabCut with skin penalty. */
+const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+const MODEL_BASE = location.protocol.startsWith('http')
+  ? 'models/' : 'https://ahmedsbra.github.io/spcam3d-releases/models/';
+let ortPromise = null;
+const ortSessions = {};
+function segStatus(t) { const el = $('seg-status'); if (el) el.textContent = t; }
+function loadOrt() {
+  if (window.ort) return Promise.resolve(window.ort);
+  if (!ortPromise) ortPromise = new Promise((resolve, reject) => {
+    const sc = document.createElement('script');
+    sc.src = ORT_CDN + 'ort.min.js';
+    sc.onload = () => {
       try {
-        window.SpCamNative.segmentAI(image.canvas.toDataURL('image/jpeg', 0.9).split(',')[1], id);
-        setTimeout(() => { if (window[id]) { delete window[id]; resolve(E.segment(image.rgba, image.w, image.h, seed)); } }, 20000);
-        return;
-      } catch (e) { /* fall through */ }
-    }
-    setTimeout(() => resolve(E.segment(image.rgba, image.w, image.h, seed)), 30);
+        ort.env.wasm.wasmPaths = ORT_CDN;
+        ort.env.wasm.numThreads = 1; // Safari has no cross-origin isolation here
+        ort.env.wasm.simd = true;
+      } catch (e) { /* defaults */ }
+      resolve(window.ort);
+    };
+    sc.onerror = () => reject(new Error('ort load failed'));
+    document.head.appendChild(sc);
   });
+  return ortPromise;
+}
+async function ortSession(name, file) {
+  if (!ortSessions[name]) {
+    const ort = await loadOrt();
+    ortSessions[name] = await ort.InferenceSession.create(MODEL_BASE + file,
+      { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+  }
+  return ortSessions[name];
+}
+function tensorFromCanvas(image, size, pad) {
+  const scale = size / Math.max(image.w, image.h);
+  const nw = pad ? Math.round(image.w * scale) : size;
+  const nh = pad ? Math.round(image.h * scale) : size;
+  const cv = document.createElement('canvas'); cv.width = size; cv.height = size;
+  const ctx = cv.getContext('2d');
+  ctx.drawImage(image.canvas, 0, 0, nw, nh);
+  const data = ctx.getImageData(0, 0, size, size).data;
+  const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+  const out = new Float32Array(3 * size * size);
+  for (let c = 0; c < 3; c++)
+    for (let i = 0; i < size * size; i++)
+      out[c * size * size + i] = (data[i * 4 + c] / 255 - mean[c]) / std[c];
+  return { data: out, nw, nh };
+}
+async function salientWeb(image) {
+  segStatus('جارٍ تحميل نموذج الفصل الذكي مرة واحدة ثم يُحفظ على جهازك…');
+  const sess = await ortSession('u2net', 'u2netp.onnx');
+  segStatus('جارٍ تحليل الصورة وفصل القطعة عن اليد والخلفية…');
+  const t = tensorFromCanvas(image, 320, false);
+  const ort = window.ort;
+  const res = await sess.run({ [sess.inputNames[0]]:
+    new ort.Tensor('float32', t.data, [1, 3, 320, 320]) });
+  const raw = res[sess.outputNames[0]].data;
+  let mn = 1e9, mx = -1e9;
+  for (const v of raw) { mn = Math.min(mn, v); mx = Math.max(mx, v); }
+  const sal = new Float32Array(image.w * image.h);
+  for (let y = 0; y < image.h; y++) for (let x = 0; x < image.w; x++) {
+    const sx = Math.min(319, (x * 320 / image.w) | 0), sy = Math.min(319, (y * 320 / image.h) | 0);
+    sal[y * image.w + x] = (raw[sy * 320 + sx] - mn) / Math.max(mx - mn, 1e-8);
+  }
+  return sal;
+}
+async function samWeb(image, points, negatives) {
+  const ort = await loadOrt();
+  if (!image._samEmb) {
+    segStatus('جارٍ تجهيز نموذج تحديد القطعة (SlimSAM)…');
+    const vs = await ortSession('samVision', 'slimsam-vision-quantized.onnx');
+    const t = tensorFromCanvas(image, 1024, true);
+    const emb = await vs.run({ pixel_values:
+      new ort.Tensor('float32', t.data, [1, 3, 1024, 1024]) });
+    image._samEmb = { emb, nw: t.nw, nh: t.nh };
+  }
+  const { emb, nw, nh } = image._samEmb;
+  const ds = await ortSession('samDecoder', 'slimsam-decoder-quantized.onnx');
+  const all = points.concat(negatives);
+  const labels = points.map(() => 1n).concat(negatives.map(() => 0n));
+  const res = await ds.run({
+    input_points: new ort.Tensor('float32',
+      new Float32Array(all.flatMap(p => [p.x * nw, p.y * nh])), [1, 1, all.length, 2]),
+    input_labels: new ort.Tensor('int64', BigInt64Array.from(labels), [1, 1, all.length]),
+    image_embeddings: emb.image_embeddings,
+    image_positional_embeddings: emb.image_positional_embeddings
+  });
+  return decodeSamMasks(res.pred_masks.data, Array.from(res.iou_scores.data), image);
+}
+function decodeSamMasks(raw, scores, image) {
+  // raw: 3 masks of 256x256 over the padded square; crop to image aspect
+  const masks = [];
+  const cw = Math.round(256 * image.w / Math.max(image.w, image.h));
+  const ch = Math.round(256 * image.h / Math.max(image.w, image.h));
+  for (let k = 0; k < 3; k++) {
+    const m = new Uint8Array(image.w * image.h);
+    for (let y = 0; y < image.h; y++) for (let x = 0; x < image.w; x++) {
+      const sx = Math.min(cw - 1, (x * cw / image.w) | 0);
+      const sy = Math.min(ch - 1, (y * ch / image.h) | 0);
+      m[y * image.w + x] = raw[k * 256 * 256 + sy * 256 + sx] > 0 ? 1 : 0;
+    }
+    masks.push(m);
+  }
+  return { masks, scores };
+}
+function nativeCall(method, args) {
+  return new Promise((resolve, reject) => {
+    const id = 'cb' + Date.now() + Math.floor(Math.random() * 1e6);
+    const timer = setTimeout(() => { delete window[id]; reject(new Error('native timeout')); }, 60000);
+    window[id] = b64 => { clearTimeout(timer); delete window[id]; resolve(b64 || ''); };
+    try { window.SpCamNative[method](...args, id); }
+    catch (e) { clearTimeout(timer); delete window[id]; reject(e); }
+  });
+}
+async function salientNative(image) {
+  const b64 = await nativeCall('segmentAI',
+    [image.canvas.toDataURL('image/jpeg', 0.9).split(',')[1]]);
+  if (!b64) throw new Error('native salient empty');
+  const bin = atob(b64);
+  const nw = bin.charCodeAt(0) | (bin.charCodeAt(1) << 8);
+  const nh = bin.charCodeAt(2) | (bin.charCodeAt(3) << 8);
+  const sal = new Float32Array(image.w * image.h);
+  for (let y = 0; y < image.h; y++) for (let x = 0; x < image.w; x++) {
+    const sx = Math.min(nw - 1, (x * nw / image.w) | 0);
+    const sy = Math.min(nh - 1, (y * nh / image.h) | 0);
+    sal[y * image.w + x] = bin.charCodeAt(4 + sy * nw + sx) / 255;
+  }
+  return sal;
+}
+async function samNative(image, points, negatives) {
+  const payload = JSON.stringify({ points, negatives });
+  const b64 = await nativeCall('segmentSAM',
+    [image.canvas.toDataURL('image/jpeg', 0.9).split(',')[1], payload]);
+  if (!b64) throw new Error('native SAM empty');
+  const bin = atob(b64);
+  const scores = [];
+  const dv = new DataView(new ArrayBuffer(4));
+  for (let k = 0; k < 3; k++) {
+    for (let i = 0; i < 4; i++) dv.setUint8(i, bin.charCodeAt(1 + k * 4 + i));
+    scores.push(dv.getFloat32(0, true));
+  }
+  const raw = new Float32Array(3 * 256 * 256);
+  for (let i = 0; i < raw.length; i++) raw[i] = bin.charCodeAt(13 + i) ? 1 : -1;
+  return decodeSamMasks(raw, scores, image);
+}
+async function segmentImage(image, seed) {
+  const seedPt = seed ? { x: seed.x / image.w, y: seed.y / image.h } : null;
+  try {
+    let points, negatives;
+    if (seedPt) {
+      points = [seedPt];
+      // negatives: skin areas away from the tap
+      const skin = E.skinMask(image.rgba, image.w, image.h);
+      const sal = new Float32Array(image.w * image.h);
+      for (let p = 0; p < sal.length; p++) sal[p] = skin[p] ? 0.9 : 0.1;
+      negatives = E.candidatePoints(image.rgba, sal, image.w, image.h).negatives
+        .filter(q => Math.hypot(q.x - seedPt.x, q.y - seedPt.y) > 0.18);
+    }
+    const useNativeSam = window.SpCamNative && window.SpCamNative.segmentSAM;
+    if (!seedPt) {
+      const salient = useNativeSam || (window.SpCamNative && !location.protocol.startsWith('http'))
+        ? await salientNative(image).catch(() => salientWeb(image))
+        : await salientWeb(image);
+      const cand = E.candidatePoints(image.rgba, salient, image.w, image.h);
+      points = cand.points; negatives = cand.negatives;
+      image._salient = salient;
+    }
+    const { masks, scores } = useNativeSam
+      ? await samNative(image, points, negatives)
+      : await samWeb(image, points, negatives);
+    const best = E.chooseMask(masks, scores, image.rgba, image.w, image.h, points);
+    if (!best || best.cov < 0.01) throw new Error('SAM mask too small');
+    return E.postProcess(best.mask, image.w, image.h, points[0]);
+  } catch (err) {
+    console.warn('AI segmentation failed, fallback:', err);
+    try {
+      if (window.SpCamNative && window.SpCamNative.segmentAI && !seedPt) {
+        const salient = image._salient || await salientNative(image);
+        return E.refineSalient(image.rgba, salient, image.w, image.h);
+      }
+    } catch (e) { /* GrabCut below */ }
+    return E.segment(image.rgba, image.w, image.h, seed);
+  }
 }
 
 /* ---------- segment screen ---------- */
@@ -118,7 +280,7 @@ $('seg-canvas').addEventListener('pointerdown', async ev => {
   const { x, y } = segPointer(ev);
   if (tool === 'tap') {
     toast('جارٍ فصل العنصر الذي لمسته…');
-    mask = E.segment(img.rgba, img.w, img.h, { x, y });
+    mask = await segmentImage(img, { x, y });
     drawSeg();
   } else { brushing = true; brushAt(x, y); }
 });
