@@ -2,5 +2,7 @@
   "app": "SpCam3d",
   "version": "2.13.0",
   "apk": "https://github.com/ahmedsbra/spcam3d-releases/releases/download/v2.13.0/SpCam3d.apk",
-  "ipa": "https://github.com/ahmedsbra/spcam3d-releases/releases/download/v2.13.0/SpCam3d.ipa"
+  "ipa": "https://github.com/ahmedsbra/spcam3d-releases/releases/download/v2.13.0/SpCam3d.ipa",
+  "exe": "https://github.com/ahmedsbra/spcam3d-releases/releases/download/v2.13.0/SpCam3d-Setup-2.13.0.exe",
+  "portable": "https://github.com/ahmedsbra/spcam3d-releases/releases/download/v2.13.0/SpCam3d-Portable-2.13.0.exe"
 }
